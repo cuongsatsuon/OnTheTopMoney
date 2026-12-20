@@ -38,9 +38,17 @@ services:
       FREE_ONLY: ${MUSE_VPN_FREE_ONLY:-}
       # api/worker gọi sidecar ở cổng 8000 của namespace này → chỉ mở đúng cổng đó cho mạng docker.
       FIREWALL_INPUT_PORTS: "8000"
-      # Control server của gluetun mặc định nghe :8000 (trùng sidecar) → dời sang loopback.
-      HTTP_CONTROL_SERVER_ADDRESS: "127.0.0.1:9999"
+      # Control server của gluetun mặc định nghe :8000 (trùng sidecar) → dời sang loopback :8001. KHÔNG dùng 9999: đó là
+      # health server mặc định của gluetun (HEALTH_SERVER_ADDRESS) — trùng cổng thì healthcheck hỏng, video-studio không lên.
+      HTTP_CONTROL_SERVER_ADDRESS: "127.0.0.1:8001"
       TZ: Asia/Ho_Chi_Minh
+    # Healthcheck có sẵn của gluetun, nới thời gian khởi động: nối VPN (nhất là server free đông người) có thể mất > 20 giây.
+    healthcheck:
+      test: ["CMD", "/gluetun-entrypoint", "healthcheck"]
+      interval: 15s
+      timeout: 5s
+      retries: 4
+      start_period: 90s
     logging:
       driver: json-file
       options:
