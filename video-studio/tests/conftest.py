@@ -37,6 +37,8 @@ class FakeMuse:
     send_otp_fails: bool = False
     #: `save_account` làm phiên hợp lệ lại (phiên nạp từ file cần "save-account" mới qua auth/check).
     repairable: bool = False
+    #: Thông báo `MuseAuthError` của bước kết nối máy tạo video (bootstrap / wake / token) — phiên vẫn hợp lệ.
+    connect_error: str | None = None
     calls: list[Any] = field(default_factory=list)
     prompts: list[str] = field(default_factory=list)
     images: list[list[tuple[str, bytes]]] = field(default_factory=list)
@@ -93,6 +95,8 @@ class FakeClient:
     async def connect(self) -> None:
         if not self.muse.session_ok:
             raise FakeAuthError("No valid saved Muse session")
+        if self.muse.connect_error:
+            raise FakeAuthError(self.muse.connect_error)
 
     async def generate_video(self, *, prompt: str, images: list[Path], output_dir: str, timeout: float, min_videos: int) -> Any:
         self.muse.calls.append(("generate", timeout, min_videos))

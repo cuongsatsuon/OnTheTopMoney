@@ -46,6 +46,28 @@ PENDING_LOGIN_TTL_SECONDS = 10 * 60
 CONFIRM_ATTEMPTS_MAX = 5
 #: Lượt kiểm phiên gần nhất còn dùng được trong bấy nhiêu giây (màn Xưởng video mở lại không gọi Muse liên tục).
 STATUS_CACHE_SECONDS = 60
+
+#: `MuseAuthError` của các bước SAU đăng nhập (`MuseClient.connect` → `bootstrap_hatch`): tiền tố thông báo của muse_ai
+#: → tên bước. Phiên vẫn hợp lệ, chỉ không kết nối được máy tạo video → báo MUSE_ERROR, không báo "chưa đăng nhập".
+CONNECT_STEPS = (
+    ("Muse bootstrap page failed", "tải trang Muse"),
+    ("bootstrap field", "đọc cấu hình máy Muse"),
+    ("Muse VM wake failed", "đánh thức máy Muse"),
+    ("Muse Hatch token request failed", "lấy token kết nối"),
+    ("Hatch admission credential is missing", "lấy token kết nối"),
+)
+
+
+def connect_step(exc: BaseException) -> tuple[str, str] | None:
+    """Bước kết nối hỏng + chi tiết an toàn để log (mã HTTP / tên trường), hoặc `None` nếu là lỗi phiên thật."""
+    text = str(exc)
+    for prefix, step in CONNECT_STEPS:
+        if text.startswith(prefix):
+            status = re.search(r"HTTP (\d{3})", text)
+            field = re.match(r"bootstrap field '(\w+)'", text)
+            detail = f"HTTP {status.group(1)}" if status else f"thiếu {field.group(1)}" if field else "-"
+            return step, detail
+    return None
 #: Thư mục video chưa được server lấy đi (job lỗi giữa chừng) bị dọn sau 3 ngày.
 OUTPUT_RETENTION_SECONDS = 3 * 24 * 3600
 IMAGE_MAX_BYTES = 10 * 1024 * 1024
@@ -388,8 +410,13 @@ def create_app(
                             timeout=float(body.timeout_sec),
                             min_videos=body.min_videos,
                         )
-                except muse.auth_error:
+                except muse.auth_error as exc:
                     shutil.rmtree(out_dir, ignore_errors=True)
+                    failed = connect_step(exc)
+                    if failed is not None:
+                        log.warning("kết nối máy tạo video Muse lỗi ở bước %s (%s)", *failed)
+                        raise StudioError(502, "MUSE_ERROR", f"Muse lỗi khi {failed[0]}") from None
+                    log.warning("phiên Muse không hợp lệ khi tạo video")
                     status_cache = (False, clock())
                     raise StudioError(401, "MUSE_NOT_LOGGED_IN", "phiên Muse đã hết — đăng nhập lại") from None
                 except TimeoutError:

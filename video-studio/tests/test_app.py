@@ -202,6 +202,30 @@ def test_tao_video_phien_het_han(client: TestClient, muse: FakeMuse) -> None:
     assert client.get("/auth/status").json()["loggedIn"] is False
 
 
+@pytest.mark.parametrize(
+    ("message", "step", "detail"),
+    [
+        ("Muse VM wake failed: HTTP 403: secret-body (cookies=['hatch_sess'])", "đánh thức máy Muse", "HTTP 403"),
+        ("bootstrap field 'gatewayUrl' not found", "đọc cấu hình máy Muse", "thiếu gatewayUrl"),
+        ("Muse Hatch token request failed: HTTP 429: secret-body", "lấy token kết nối", "HTTP 429"),
+    ],
+)
+def test_loi_ket_noi_may_muse_khong_bao_chua_dang_nhap(
+    client: TestClient, muse: FakeMuse, caplog: pytest.LogCaptureFixture, message: str, step: str, detail: str
+) -> None:
+    login(client)
+    muse.connect_error = message
+    with caplog.at_level("WARNING"):
+        res = client.post("/generate", json=gen_body())
+    assert res.status_code == 502
+    assert res.json()["code"] == "MUSE_ERROR"
+    assert step in res.json()["message"]
+    assert "secret" not in res.text and "secret" not in caplog.text and "hatch_sess" not in caplog.text
+    assert f"{step} ({detail})" in caplog.text
+    # Phiên vẫn hợp lệ: không xoá trạng thái đăng nhập.
+    assert client.get("/auth/status").json()["loggedIn"] is True
+
+
 def test_dang_tao_video_khac_thi_tu_choi_ngay(client: TestClient, muse: FakeMuse) -> None:
     """Lượt tạo mồ côi (worker khởi động lại) còn giữ khoá → lượt mới 503 `STUDIO_BUSY` ngay, không xếp hàng chờ khoá."""
     login(client)
