@@ -21,6 +21,8 @@ export const AI_FEATURE_CATEGORY: Record<AiFeature, AiCategory> = {
   image_prompt: 'content',
   // Story 10.1: viết prompt video (model chữ). Video Muse không qua OpenAI — không tính vào hạn mức AI.
   studio_prompt: 'content',
+  // Story 10.2: viết kịch bản video (model chữ).
+  studio_script: 'content',
   image_generate: 'image',
 }
 

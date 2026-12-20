@@ -412,3 +412,24 @@
 - source_spec: `spec-10-1-xuong-video.md`
   summary: (Review lượt 1) Lặt vặt sidecar / cấu hình: (a) `GET /auth/status` đọc lượt chờ mã không qua `auth_lock` — đúng lúc hết hạn 10 phút mà `/auth/confirm` đang chạy thì phiên HTTP của lượt bị đóng giữa chừng → 502 `MUSE_ERROR` (bấm Gửi mã lại). (b) Server tạm dừng lượt tạo (hạn chót / worker dừng) trong lúc sidecar còn chạy: file Muse ghi sau lời `DELETE /files` còn nằm tới lượt tạo kế tiếp dọn (> 3 ngày). (c) Sidecar `strip()` token còn server thì không; token < 32 ký tự trong `deploy/.env` làm api / worker không khởi động (không chỉ Xưởng video) — runbook đã hướng dẫn `openssl rand -hex 32`.
   evidence: `video-studio/video_studio/app.py` `current_pending` / `prune_outputs`, `video_studio/settings.py` `from_env`, `server/src/platform/config/index.ts` `VIDEO_STUDIO_TOKEN`.
+- source_spec: `spec-10-2-xuong-video-nhieu-buoc.md`
+  summary: Giai đoạn B — hậu kỳ sau khi Muse trả video: phụ đề tiếng Việt (từ lời của kịch bản), chèn nhạc nền (khi brief `music=false` để Muse không tự thêm nhạc), gắn nhãn "nội dung tạo bằng AI" khi xuất video (nhất là có người / giọng mô phỏng).
+  evidence: Research `technical-quy-trinh-video-ai-nhieu-buoc-2026-12-20/research.md` (bước 6, [16][17]); Story 10.2 chỉ làm giai đoạn A, video Cloudinary là file Muse trả nguyên trạng (`modules/studio/jobs.ts`).
+- source_spec: `spec-10-2-xuong-video-nhieu-buoc.md`
+  summary: Giai đoạn C — thư viện nhân vật dùng lại giữa các video; tạo bảng nhân vật (trước / nghiêng / sau / cận mặt) và bảng sản phẩm (trước / nghiêng / sau / trên / cận nhãn) bằng Muse Image để làm ảnh tham khảo đã chốt.
+  evidence: Research mục 1 ([1][2][6]); hiện nhân vật chỉ là ô chữ `brief.character` + tối đa 1 ảnh vai trò `character` (`VideoBrief`, `packages/shared/src/studio.ts`).
+- source_spec: `spec-10-2-xuong-video-nhieu-buoc.md`
+  summary: Giai đoạn D — lời tiếng Việt bằng TTS rồi gửi Muse làm tham khảo `@Audio`, tạo tiếp từ khung cuối để nối video dài hơn 30 giây. Cần thử trước trên bản Muse người dùng thường (sidecar dùng client không chính thức, chưa rõ có nhận âm thanh / video tham khảo không). Đổi sidecar là việc "Ask First".
+  evidence: Research mục 2 / bảng quy trình bước 4–5; `video-studio/video_studio/app.py` `GenerateRequest` chỉ có `prompt` + `images`.
+- source_spec: `spec-10-2-xuong-video-nhieu-buoc.md`
+  summary: Thử thật (chủ shop): Muse có nói tiếng Việt đúng lời trong ngoặc kép không (`voice='dialogue'` và `voiceover`), có tôn trọng mốc giây + "Hard cut to" của prompt nhiều cảnh không, video 30 giây có đủ số cảnh / đúng thứ tự không, `voice='none'` có thật không lời không. Kết quả quyết định có làm giai đoạn D. Ngân sách lời 4,5 âm tiết / giây (`speechBudget`) là ước lượng — chỉnh theo đo thật.
+  evidence: Chỉ có test với OpenAI / Muse giả (`server/test/studio*.test.ts`); nhãn giọng ghi "Muse nói tiếng Việt chưa được kiểm chứng" (`VIDEO_VOICE_NOTE`).
+- source_spec: `spec-10-2-xuong-video-nhieu-buoc.md`
+  summary: Cú pháp gọi ảnh tham khảo trong bản chat của Muse: prompt ghép dùng "Image 1 is the product…" (tiếng Anh tự nhiên); API chính thức dùng `@Image1`. Thử cả hai trên bản người dùng thường, nếu `@ImageN` giữ sản phẩm / nhân vật tốt hơn thì đổi khuôn trong `assembleMusePrompt`.
+  evidence: `server/src/modules/ai/prompts/video.ts` `assembleMusePrompt`; research [1][2].
+- source_spec: `spec-10-2-xuong-video-nhieu-buoc.md`
+  summary: Review lượt 1 (thấp) — bấm "Dùng lại kịch bản" khi AI đang viết kịch bản / ghép prompt: `onSuccess` của lời gọi cũ ghi đè nháp vừa nạp. Sửa: `reuseScript` huỷ / `reset()` hai mutation (đưa `stop` lên) hoặc đổi `key` của trình hướng dẫn.
+  evidence: `web/src/screens/VideoStudio.tsx` `runScript` / `runPrompt` (`onSuccess` → `setDraft`) và `reuseScript`.
+- source_spec: `spec-10-2-xuong-video-nhieu-buoc.md`
+  summary: Review lượt 1 (thấp) — ô giây trong bảng cảnh là `type=number` điều khiển, `''` thành `0`: xoá để gõ lại hiện "0", gõ "5" thành "05"; Firefox gõ "4." đọc thành `''`. Sửa: giữ chuỗi thô trong state cục bộ, chốt số khi blur.
+  evidence: `web/src/screens/VideoStudio.tsx` hàm `num` + ô `startSec` / `endSec` của bảng cảnh.

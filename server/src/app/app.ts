@@ -211,7 +211,7 @@ export function buildApp({ sql, db, logger, http = {}, loginLimiter, health, eve
     // Sinh ảnh AI (Story 6.3): enqueue `content.image.generate` cùng transaction → cần `jobs`.
     if (jobs) registerMediaGenerate(app, { db, cipher: aiDeps.cipher, media: mediaStores, jobs, ...(clock ? { now: clock } : {}) })
   }
-  // Xưởng video (Story 10.1): "AI viết prompt" cần `events` (gateway AI); tạo video cần `jobs` (enqueue `studio.generate`).
+  // Xưởng video (Story 10.1 / 10.2): "AI viết kịch bản" / "Ghép prompt" cần `events` (gateway AI); tạo video cần `jobs`.
   registerStudio(app, {
     db,
     studio: studio ?? createVideoStudioClient({}),

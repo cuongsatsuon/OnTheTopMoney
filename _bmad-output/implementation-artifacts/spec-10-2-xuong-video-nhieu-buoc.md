@@ -2,7 +2,7 @@
 title: 'Story 10.2 — Xưởng video nhiều bước (giai đoạn A): Brief → Kịch bản + danh sách cảnh → Prompt nhiều cảnh → Tạo'
 type: 'feature'
 created: '2026-12-20'
-status: 'ready-for-dev'
+status: 'done'
 route: 'dispatch'
 baseline_commit: 'b2e42f0'
 context:
@@ -176,11 +176,11 @@ Job lưu kèm brief và kịch bản, để có thể "Tạo lại" hoặc "Dùn
 ## Tasks & Acceptance
 
 **Execution:**
-- [ ] Shared: hợp đồng, normalize, đếm âm tiết, tăng giới hạn.
-- [ ] AI: lệnh viết kịch bản (`studio_script`) + lệnh dịch cảnh + `assembleMusePrompt` + test.
-- [ ] Server: migration, cột, route `/studio/script`, `/studio/prompt` mới, lưu brief / script, DTO + test.
-- [ ] Web: trình hướng dẫn 3 bước, Tạo lại, Dùng lại kịch bản, nháp `sessionStorage` + test helper.
-- [ ] `deferred-work.md`: giai đoạn B (hậu kỳ: phụ đề, nhạc, nhãn AI), C (thư viện nhân vật, bảng nhân vật / sản phẩm bằng Muse Image), D (TTS tiếng Việt + `@Audio`, tạo tiếp — cần thử bản Muse người dùng thường); thử Muse nói tiếng Việt; cú pháp gọi ảnh trong bản chat (`Image 1` hay `@Image1`).
+- [x] Shared: hợp đồng, normalize, đếm âm tiết, tăng giới hạn.
+- [x] AI: lệnh viết kịch bản (`studio_script`) + lệnh dịch cảnh + `assembleMusePrompt` + test.
+- [x] Server: migration, cột, route `/studio/script`, `/studio/prompt` mới, lưu brief / script, DTO + test.
+- [x] Web: trình hướng dẫn 3 bước, Tạo lại, Dùng lại kịch bản, nháp `sessionStorage` + test helper.
+- [x] `deferred-work.md`: giai đoạn B (hậu kỳ: phụ đề, nhạc, nhãn AI), C (thư viện nhân vật, bảng nhân vật / sản phẩm bằng Muse Image), D (TTS tiếng Việt + `@Audio`, tạo tiếp — cần thử bản Muse người dùng thường); thử Muse nói tiếng Việt; cú pháp gọi ảnh trong bản chat (`Image 1` hay `@Image1`).
 
 **Acceptance Criteria:**
 - Given brief 30 giây có ảnh sản phẩm và mô tả nhân vật, when bấm "AI viết kịch bản", then có 3 cảnh mở đầu để chọn và 5–7 cảnh liền nhau từ 0 tới 30 giây, sửa được từng ô.
@@ -203,3 +203,37 @@ Job lưu kèm brief và kịch bản, để có thể "Tạo lại" hoặc "Dùn
 
 **Manual checks (chủ shop tự làm trên VPS):**
 - `/xuong-video` → brief 30 giây có ảnh sản phẩm → AI viết kịch bản → chọn cảnh mở đầu, sửa một lời → ghép prompt → Tạo video → xem video có đúng thứ tự cảnh / sản phẩm / lời không. Thử cả `voice` = `dialogue` và `none`.
+
+## Implementation Notes
+
+Quyết định ở chỗ spec không nói:
+
+- **DTO thêm `references: {assetId, url | null}[]`** (ngoài `brief` / `script`): "Tạo lại" cần đúng `referenceAssetIds` (cả job tự viết prompt), "Dùng lại kịch bản" cần URL để hiện ảnh và biết ảnh nào đã bị xoá (`url: null`). `listVideoJobs` tra ảnh một lượt qua `content.uploadedImagesById`.
+- **Brief:** chuỗi tuỳ chọn (`benefits`, `offer`, `character`) mặc định `''`, `music` mặc định `true`, `references` mặc định `[]`. Mặc định nháp web: `voice='voiceover'` (theo Design Notes), 15 giây, `ugc_review`. Ảnh tải lên mặc định `product`; chọn ảnh thứ hai làm `character` thì ảnh nhân vật cũ về `product` (trần 1 ảnh nhân vật).
+- **`normalizeScript`:** co giãn theo độ dài từng cảnh (khoảng trống / chồng lấn cũng ra liền mạch; mọi cảnh dài 0 → chia đều). Cảnh < 1,5 giây gộp vào cảnh SAU (cảnh cuối thì cảnh trước), nối mô tả và lời (cắt ở trần ký tự). Phương án mở đầu lấy đúng mốc của `scenes[0]`. Schema `VideoScript` không ép liền mạch (kịch bản đang sửa); server chuẩn hoá ở `/studio/prompt` và `/studio/jobs`, web chặn "Tiếp" / "Tạo video" bằng `scriptIssue` (cần liền 0 → thời lượng).
+- **`POST /studio/jobs`:** ngoài kiểm thứ tự ảnh, còn chặn `script` không kèm `brief` (path `brief`) và brief lệch khung / thời lượng với request (path `brief`). `idea` lấy `brief.idea` khi không gửi.
+- **Dịch cảnh (`studio_prompt`):** model không thấy lời thoại — chỉ thấy nhãn `[presenter speaks]` / `[voiceover]` / `[no speech]`, nên không thể dịch / sửa lời. Câu model trả được bóc mốc giây / "Hard cut to" / ngoặc nếu model tự thêm. Mốc giây ghép dạng `0.0–3.0 s`; "Hard cut to" hạ chữ đầu khi câu mở bằng A / An / The. Lời giữ nguyên văn (chỉ gộp khoảng trắng).
+- **Cắt prompt dài:** bớt `look` trước (dưới 40 ký tự thì bỏ hẳn), rồi cắt dần mô tả cảnh dài nhất (tối thiểu 60 ký tự), rồi mô tả nhân vật; vẫn quá thì bỏ dòng cuối ở ranh giới dòng. Không bao giờ cắt giữa lời.
+- **Lệnh kịch bản** thêm từ cấm của hồ sơ (như compose) và luật không chèn link / số điện thoại / hashtag / chữ trên màn hình.
+- **Bỏ luồng một bước của 10.1:** `buildVideoPrompt` / `cleanVideoPrompt` (ý tưởng → 1 prompt) không còn ai gọi nên đã xoá; "Tự viết prompt" giữ khả năng gõ tay của 10.1 (không gửi brief / kịch bản).
+- **Web:** bảng cảnh dùng container query (`@2xl`, ~672px bề rộng thẻ) thay cho breakpoint `lg` của màn hình, vì ở ≥ 1280px thẻ nằm trong cột trái hẹp — vẫn xếp dọc khi hẹp, không tràn ở 1024px. Nháp `sessionStorage` kiểm shape từng trường bằng schema shared (web không import `zod` trực tiếp); kịch bản sửa dở (ô trống) vẫn nạp lại được. Tạo xong giữ khung / thời lượng / kiểu / giọng / nhạc cho video kế tiếp.
+- Không kiểm bằng trình duyệt: chạy app dev ghi vào `.data/` (DB nhúng, khoá mã hoá) nằm ngoài phạm vi được phép; chỉ có test helper web + typecheck. Kiểm UI thuộc mục "Manual checks".
+
+Kết quả kiểm:
+
+- `npm run db:generate -w server` → đúng một migration `server/drizzle/0049_windy_monster_badoon.sql` (2 cột jsonb null trên `video_jobs` + check `ai_usage_feature_check` thêm `studio_script`).
+- `npm run check` → thoát 0: typecheck, lint (chỉ còn cảnh báo cũ ngoài phạm vi), depcruise (0 vi phạm), server 86 file / 1713 test, web 26 file / 377 test.
+
+## Spec Change Log
+
+### Lượt 1 (review gọn)
+
+| Phát hiện | Mức | Xử lý |
+|-----------|-----|-------|
+| Prompt cũ: sau khi ghép, sửa kịch bản / ảnh / vai trò / giọng / nhạc rồi nhảy thẳng bước 3 vẫn tạo video bằng prompt cũ, job lại lưu brief / kịch bản mới (lời Muse nói ≠ kịch bản lưu; "Image 3 is the presenter" khi chỉ gửi 2 ảnh) | trung bình | **Sửa** — `web/src/lib/studio.ts` `promptSource` + `promptFingerprint` / `promptStale`; bước 3 báo "đã đổi — Ghép lại từ kịch bản" và khoá nút Tạo video (sửa tay prompt không tính); test |
+| Web cho qua cảnh < 1,5 giây, server gộp ngầm (kịch bản lưu / prompt ít cảnh hơn bảng, có thể cắt lời) | thấp | **Sửa** — `scriptIssue` báo "Cảnh N ngắn hơn 1.5 giây"; test |
+| "Dùng lại kịch bản" khi AI đang chạy bị kết quả AI ghi đè | thấp | Để sau (`deferred-work.md`) |
+| Ô giây `type=number` khó sửa (`''` → 0) | thấp | Để sau |
+| Hợp đồng shared, normalize (đúng ví dụ spec), ghép prompt (lời nguyên văn, model dịch không thấy lời, trường hợp xấu nhất 3498 ký tự + đuôi < 4000), chống chèn lệnh «», không log, route owner-auth + rate-limit, kiểm thứ tự ảnh, `voice='none'`, jsonb hỏng → null, migration, nạp nháp / Dùng lại / Tạo lại với ảnh đã xoá | — | Đã kiểm, không có lỗi |
+
+Kiểm sau sửa: `npm run check` thoát 0 (depcruise sạch 263 module; server 86 tệp / 1713 test; web 26 tệp / 379 test). Xem trên trình duyệt bản dev (1024px): bước 1 / 2 / 3 hiển thị đúng; cột giây của bảng cảnh tràn sang ô mô tả → nới `9rem` → `11rem`, ô mô tả / lời 3 dòng; nháp có prompt chưa ghép lại → báo vàng + khoá Tạo video. Chưa bấm AI thật (bản dev chưa có khoá OpenAI) và chưa tạo video Muse thật.

@@ -4,6 +4,8 @@
 //   xoá theo yêu cầu; job đang chờ / đang tạo giữ ảnh khỏi `content.media_gc` qua `studioReferenceImageIds`).
 // - `videos`: video đã lưu Cloudinary (`resource_type: video`) — `{publicId, url, bytes, format}[]`, có đúng khi `done`.
 // - `error_code` có đúng khi `failed` (`VideoJobErrorCode`).
+// - Story 10.2: `brief` / `script` — brief + kịch bản của trình hướng dẫn (jsonb, `VideoBrief` / `VideoScript`) để "Tạo lại" /
+//   "Dùng lại kịch bản"; null = tự viết prompt hoặc job trước 10.2. Đọc lại luôn qua schema (dòng hỏng → null).
 import { VIDEO_ASPECTS, VIDEO_DURATIONS, VIDEO_JOB_STATUSES } from '@ottm/shared'
 import { sql } from 'drizzle-orm'
 import { check, index, integer, jsonb, pgTable, text, timestamp, uuid } from 'drizzle-orm/pg-core'
@@ -36,6 +38,10 @@ export const videoJobs = pgTable(
     /** `VideoJobErrorCode` — có đúng khi `failed`. */
     errorCode: text('error_code'),
     videos: jsonb('videos').$type<StoredStudioVideo[]>().notNull().default(sql`'[]'::jsonb`),
+    /** `VideoBrief` (Story 10.2) — `unknown` vì đọc lại phải qua schema. */
+    brief: jsonb('brief').$type<unknown>(),
+    /** `VideoScript` (Story 10.2). */
+    script: jsonb('script').$type<unknown>(),
     createdAt: timestamp('created_at', { withTimezone: true, precision: 3 }).notNull().defaultNow(),
     /** Lúc worker nhận job (`queued` → `running`). */
     startedAt: timestamp('started_at', { withTimezone: true, precision: 3 }),

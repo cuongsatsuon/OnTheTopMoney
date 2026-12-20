@@ -1,10 +1,11 @@
-// Xưởng video (Story 10.1, AD-25). Route dưới /api/v1 → guard auth (chỉ chủ shop).
+// Xưởng video (Story 10.1 / 10.2, AD-25). Route dưới /api/v1 → guard auth (chỉ chủ shop).
 // - `GET /api/v1/studio/status` → `StudioStatusResponse` (không ném khi sidecar không trả lời: `reachable=false`).
 // - `POST /api/v1/studio/muse/login {email}` · `/muse/confirm {otp}` · `/muse/logout` → `StudioStatusResponse`.
-// - `POST /api/v1/studio/prompt {idea, aspect, durationSec, hasReference, pageIds?}` → `{prompt}` (AI, không lưu; cần `events`).
+// - `POST /api/v1/studio/script {brief}` → `{script}` · `POST /api/v1/studio/prompt {brief, script}` → `{prompt}` (AI, không
+//   lưu; cần `events`).
 // - `GET /api/v1/studio/jobs` → `{jobs}` · `POST /api/v1/studio/jobs` → 202 `VideoJobDto` (cần `jobs`) ·
 //   `DELETE /api/v1/studio/jobs/:id` → 204.
-// Không log email / OTP / prompt (body không vào log request).
+// Không log email / OTP / brief / kịch bản / prompt (body không vào log request).
 import {
   CreateVideoJobRequest,
   MuseConfirmRequest,
@@ -14,6 +15,8 @@ import {
   VideoJobsResponse,
   VideoPromptRequest,
   VideoPromptResponse,
+  VideoScriptRequest,
+  VideoScriptResponse,
 } from '@ottm/shared'
 import type { FastifyInstance } from 'fastify'
 import { z } from 'zod'
@@ -31,6 +34,7 @@ import {
   logoutMuse,
   startMuseLogin,
   writeVideoPrompt,
+  writeVideoScript,
   type StudioPromptDeps,
 } from '../modules/studio/index.ts'
 import { runAbortable } from './ai-request.ts'
@@ -41,7 +45,7 @@ export interface StudioRouteDeps {
   media: MediaStores
   /** Có thì mới đăng ký `POST /studio/jobs`. */
   jobs?: JobSender | undefined
-  /** Có (cần `events`) thì mới đăng ký `POST /studio/prompt`. */
+  /** Có (cần `events`) thì mới đăng ký `POST /studio/script` + `POST /studio/prompt`. */
   ai?: StudioPromptDeps | undefined
   log?: Logger | undefined
   now?: (() => Date) | undefined
@@ -68,6 +72,10 @@ export function registerStudio(app: FastifyInstance, deps: StudioRouteDeps): voi
 
   if (deps.ai) {
     const ai = deps.ai
+    app.post('/api/v1/studio/script', async (req, reply): Promise<VideoScriptResponse | undefined> => {
+      const input = VideoScriptRequest.parse(req.body ?? {})
+      return runAbortable(reply, async (signal) => VideoScriptResponse.parse(await writeVideoScript(ai, input, signal)))
+    })
     app.post('/api/v1/studio/prompt', async (req, reply): Promise<VideoPromptResponse | undefined> => {
       const input = VideoPromptRequest.parse(req.body ?? {})
       return runAbortable(reply, async (signal) => VideoPromptResponse.parse(await writeVideoPrompt(ai, input, signal)))

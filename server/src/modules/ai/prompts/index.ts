@@ -81,17 +81,34 @@ export {
   type ImagePromptInput,
   type ReferenceImagePromptInput,
 } from './image.ts'
-// Story 10.1: Xưởng video — "AI viết prompt" video tiếng Anh + prompt gửi Muse.
+// Story 10.1 / 10.2: Xưởng video — kịch bản (`studio_script`), dịch cảnh + ghép prompt Muse (`studio_prompt`), prompt gửi Muse.
 export {
+  VIDEO_NO_MUSIC,
+  VIDEO_NO_SPEECH,
   VIDEO_NO_TEXT,
   VIDEO_PRESERVE_PRODUCT,
   VIDEO_PROMPT_MAX_OUTPUT_TOKENS,
+  VIDEO_SCENES_FIELD_MAX,
+  VIDEO_VIETNAMESE_SPEECH,
+  assembleMusePrompt,
   buildMuseVideoPrompt,
-  buildVideoPrompt,
-  cleanVideoPrompt,
-  videoPromptInput,
-  videoPromptInstructions,
+  buildVideoScenesPrompt,
+  parseVideoScenesOutput,
+  videoScenesInput,
+  videoScenesInstructions,
+  videoScenesOutputSchema,
+  type AssembleMusePromptInput,
   type MuseVideoPromptInput,
   type VideoBrand,
-  type VideoPromptContext,
+  type VideoScenesContext,
+  type VideoScenesOutput,
 } from './video.ts'
+export {
+  VIDEO_SCRIPT_MAX_OUTPUT_TOKENS,
+  buildVideoScriptPrompt,
+  parseVideoScriptOutput,
+  videoScriptInput,
+  videoScriptInstructions,
+  videoScriptOutputSchema,
+  type VideoScriptContext,
+} from './video-script.ts'

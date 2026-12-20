@@ -344,6 +344,13 @@
       "when": 1797743896642,
       "tag": "0048_curvy_devos",
       "breakpoints": true
+    },
+    {
+      "idx": 49,
+      "version": "7",
+      "when": 1797763068603,
+      "tag": "0049_windy_monster_badoon",
+      "breakpoints": true
     }
   ]
 }
