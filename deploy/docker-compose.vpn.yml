@@ -34,6 +34,8 @@ services:
       OPENVPN_USER: ${MUSE_VPN_OPENVPN_USER:-}
       OPENVPN_PASSWORD: ${MUSE_VPN_OPENVPN_PASSWORD:-}
       SERVER_COUNTRIES: ${MUSE_VPN_COUNTRIES:-United States}
+      # ProtonVPN gói miễn phí: chỉ chọn server free (on). Nhà cung cấp khác bỏ trống.
+      FREE_ONLY: ${MUSE_VPN_FREE_ONLY:-}
       # api/worker gọi sidecar ở cổng 8000 của namespace này → chỉ mở đúng cổng đó cho mạng docker.
       FIREWALL_INPUT_PORTS: "8000"
       # Control server của gluetun mặc định nghe :8000 (trùng sidecar) → dời sang loopback.
