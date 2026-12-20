@@ -35,6 +35,8 @@ class FakeMuse:
     generate_mode: str = "ok"
     release: Any = None
     send_otp_fails: bool = False
+    #: `save_account` làm phiên hợp lệ lại (phiên nạp từ file cần "save-account" mới qua auth/check).
+    repairable: bool = False
     calls: list[Any] = field(default_factory=list)
     prompts: list[str] = field(default_factory=list)
     images: list[list[tuple[str, bytes]]] = field(default_factory=list)
@@ -62,6 +64,9 @@ class FakeAuth:
         return {}
 
     async def save_account(self) -> dict:
+        self.muse.calls.append("save_account")
+        if self.muse.repairable:
+            self.muse.session_ok = True
         return {"saved": True}
 
     async def auth_check(self) -> dict:

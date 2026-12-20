@@ -230,7 +230,20 @@ def create_app(
         auth = muse.new_auth()
         try:
             await auth.load_cookies()
-            ok = (await auth.auth_check()).get("ok") is True
+            check = await auth.auth_check()
+            ok = check.get("ok") is True
+            if not ok:
+                # Như `MuseAuth.ensure_session`: phiên nạp lại từ file có lúc cần "save-account" mới qua auth/check.
+                # Chỉ log mã HTTP, không log nội dung phản hồi.
+                log.warning("kiểm phiên Muse không qua (HTTP %s) — thử save-account", check.get("status"))
+                await auth.save_account()
+                check = await auth.auth_check()
+                ok = check.get("ok") is True
+                if not ok:
+                    log.warning("kiểm phiên Muse vẫn không qua sau save-account (HTTP %s)", check.get("status"))
+            if ok:
+                # Muse có thể xoay cookie: lưu lại bản mới nhất để phiên không hết hạn sớm.
+                await auth.save_cookies()
         except muse.auth_error:
             ok = False
         except Exception as exc:  # noqa: BLE001

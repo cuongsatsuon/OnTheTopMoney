@@ -130,6 +130,16 @@ def test_phien_het_han_thi_status_false_va_co_cache(client: TestClient, muse: Fa
     assert client.get("/auth/status").json()["loggedIn"] is False
 
 
+def test_phien_nap_lai_can_save_account_thi_van_dang_nhap(client: TestClient, muse: FakeMuse, clock: Clock) -> None:
+    login(client)
+    muse.session_ok = False
+    muse.repairable = True
+    clock.now += STATUS_CACHE_SECONDS + 1
+    muse.calls.clear()
+    assert client.get("/auth/status").json()["loggedIn"] is True
+    assert muse.calls == ["check", "save_account", "check"]
+
+
 def test_mask_contact() -> None:
     assert mask_contact("a@b.vn") == "a***@b.vn"
     assert mask_contact("khong") == "***"
