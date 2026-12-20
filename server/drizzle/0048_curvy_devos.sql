@@ -1,0 +1,2 @@
+ALTER TABLE "video_jobs" DROP CONSTRAINT "video_jobs_duration_check";--> statement-breakpoint
+ALTER TABLE "video_jobs" ADD CONSTRAINT "video_jobs_duration_check" CHECK ("video_jobs"."duration_sec" in (5, 10, 15, 20, 30));

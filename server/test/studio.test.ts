@@ -274,6 +274,16 @@ describe('POST /studio/jobs + studio.generate', () => {
     expect((await create({ prompt: 'ngắn' })).statusCode).toBe(400)
   })
 
+  it('video 20 / 30 giây (Muse Video 2): lưu được qua ràng buộc DB, prompt gửi Muse nói đúng thời lượng', async () => {
+    sidecar.loggedIn = true
+    expect((await created({ durationSec: 20 })).durationSec).toBe(20)
+    const job = await created({ aspect: '16:9', durationSec: 30 })
+    expect(job.durationSec).toBe(30)
+    expect(await runJob(job.id)).toBe('done')
+    const generate = sidecar.requests.filter((r) => r.path === '/generate').at(-1)!.body as { prompt: string }
+    expect(generate.prompt).toContain('Format: horizontal 16:9 video, about 30 seconds long.')
+  })
+
   it('thành công: 202 queued + job pg-boss cùng transaction → job tạo video, lưu Cloudinary video, dọn file sidecar', async () => {
     sidecar.loggedIn = true
     sidecar.videosPerJob = 2

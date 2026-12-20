@@ -24,6 +24,8 @@ const PACING_GUIDE: Record<VideoDuration, string> = {
   5: 'about 5 seconds: ONE continuous shot with a single clear camera move and one action',
   10: 'about 10 seconds: 2–3 short shots (e.g. establishing → detail → hero), smooth transitions',
   15: 'about 15 seconds: 3–4 shots building a mini story (hook → product in use → detail → hero ending)',
+  20: 'about 20 seconds: 4–5 shots with a clear arc (hook → problem or context → product in use → detail → hero ending), keep the product the same in every shot',
+  30: 'about 30 seconds: 5–7 shots telling a short story (hook in the first 2 seconds → context → product in use from several angles → key detail → result → hero ending), same product, outfit and setting style in every shot',
 }
 
 const oneLine = (text: string) => text.replace(/\s+/g, ' ').trim()

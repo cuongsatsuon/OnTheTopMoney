@@ -20,7 +20,7 @@ export const VIDEO_ASPECT_LABEL: Record<VideoAspect, string> = {
 }
 
 /** Thời lượng (giây) — cũng chỉ nói trong prompt. */
-export const VIDEO_DURATIONS = [5, 10, 15] as const
+export const VIDEO_DURATIONS = [5, 10, 15, 20, 30] as const
 export const VideoDuration = z.literal(VIDEO_DURATIONS)
 export type VideoDuration = z.infer<typeof VideoDuration>
 

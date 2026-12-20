@@ -337,6 +337,13 @@
       "when": 1797737983219,
       "tag": "0047_complex_cassandra_nova",
       "breakpoints": true
+    },
+    {
+      "idx": 48,
+      "version": "7",
+      "when": 1797743896642,
+      "tag": "0048_curvy_devos",
+      "breakpoints": true
     }
   ]
 }
