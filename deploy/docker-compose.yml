@@ -11,6 +11,8 @@
 # chuyển phần api tới 127.0.0.1:${API_HOST_PORT} và phần web (`/`) tới 127.0.0.1:${WEB_HOST_PORT}
 # (mẫu: deploy/nginx.conf.example). Ảnh/file nằm trên Cloudinary (CLOUDINARY_URL), không lưu trên máy chủ. api và web chỉ publish trên 127.0.0.1;
 # worker, postgres không publish cổng nào. Không service nào giữ 80/443.
+# Service `video-studio` (Xưởng video, Story 10.1) thuộc profile `studio`: bật bằng COMPOSE_PROFILES=web,studio (hoặc
+# `studio`) + VIDEO_STUDIO_TOKEN, VIDEO_STUDIO_STATE_KEY trong deploy/.env (runbook mục 11). Không publish cổng.
 # Service `web` thuộc profile `web`: deploy/.env đặt COMPOSE_PROFILES=web (web chạy trên VPS) nên
 # `docker compose up -d --build` chạy luôn web; COMPOSE_PROFILES trống = web ở Hostinger (runbook mục 8), VPS chỉ chạy BE.
 # IMAGE_TAG không đặt → `latest` (build lại cùng tag ghi đè image cũ — muốn rollback thì đặt tag mới mỗi lần).
@@ -66,6 +68,10 @@ x-app-env: &app-env
   CLOUDINARY_FOLDER: ${CLOUDINARY_FOLDER:-}
   # Cron dọn file Cloudinary mồ côi (Story 9.3): off | dry_run | on | force; trống → dry_run (cả production).
   MEDIA_ORPHAN_SWEEP: ${MEDIA_ORPHAN_SWEEP:-}
+  # Xưởng video (Story 10.1): đặt VIDEO_STUDIO_TOKEN thì api/worker gọi sidecar `video-studio` trong mạng backend; trống →
+  # màn Xưởng video báo "chưa cấu hình" (phần còn lại chạy bình thường).
+  VIDEO_STUDIO_URL: ${VIDEO_STUDIO_TOKEN:+http://video-studio:8000}
+  VIDEO_STUDIO_TOKEN: ${VIDEO_STUDIO_TOKEN:-}
 
 x-server: &server
   image: ottm-server:${IMAGE_TAG:-latest}
@@ -148,6 +154,37 @@ services:
     logging: *logging
     networks: [web]
 
+  # Xưởng video (Story 10.1, AD-25): sidecar Python bọc client Muse KHÔNG chính thức. Chỉ api/worker gọi (mạng backend,
+  # header X-Studio-Token); không publish cổng. Phiên Muse (cookie, mã hoá bằng VIDEO_STUDIO_STATE_KEY) + video chờ server
+  # lấy nằm trong volume video_studio_data. Thiếu token / khoá → tiến trình thoát, log "cấu hình sai".
+  video-studio:
+    image: ottm-video-studio:${IMAGE_TAG:-latest}
+    build:
+      context: ../video-studio
+      dockerfile: ../deploy/Dockerfile.video-studio
+    profiles: [studio]
+    restart: unless-stopped
+    environment:
+      VIDEO_STUDIO_TOKEN: ${VIDEO_STUDIO_TOKEN:-}
+      VIDEO_STUDIO_STATE_KEY: ${VIDEO_STUDIO_STATE_KEY:-}
+      VIDEO_STUDIO_STATE_DIR: /data
+    volumes:
+      - video_studio_data:/data
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=64m
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    logging: *logging
+    networks: [backend]
+
   postgres:
     image: postgres:18
     restart: unless-stopped
@@ -175,3 +212,5 @@ networks:
 
 volumes:
   pgdata: {}
+  # Xưởng video: phiên Muse mã hoá + video tạm (sidecar tự dọn thư mục cũ hơn 3 ngày).
+  video_studio_data: {}

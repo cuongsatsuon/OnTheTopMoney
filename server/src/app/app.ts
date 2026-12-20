@@ -12,6 +12,7 @@ import type { EventPublisher } from '../platform/events/index.ts'
 import type { JobSender } from '../platform/jobs/index.ts'
 import type { RealtimeHub } from '../platform/realtime/index.ts'
 import { createMediaStores, type MediaStores } from '../adapters/media/index.ts'
+import { createVideoStudioClient, type VideoStudioClient } from '../adapters/video-studio/index.ts'
 import { authPlugin, type LoginLimiter } from './auth/index.ts'
 import { registerAiBudget } from './ai-budget.ts'
 import { registerAutoreplyConfigs } from './autoreply-configs.ts'
@@ -30,6 +31,7 @@ import { registerKnowledgeItems } from './knowledge-items.ts'
 import { registerMediaAssets } from './media-assets.ts'
 import { registerMediaGenerate } from './media-generate.ts'
 import { registerMediaImagePrompt } from './media-image-prompt.ts'
+import { registerStudio } from './studio.ts'
 import { registerNotifications } from './notifications.ts'
 import { registerOAuth } from './oauth.ts'
 import { registerOnboarding } from './onboarding.ts'
@@ -103,12 +105,17 @@ export interface AppDeps {
    * công khai, tên + email đơn vị vận hành). Đăng ký cùng `events` (callback phát `privacy.purge_requested`).
    */
   privacy?: Omit<PrivacyDeps, 'db' | 'events' | 'log'>
+  /**
+   * Xưởng video (Story 10.1, AD-25): client sidecar `video-studio`. Không truyền → "chưa cấu hình" (route vẫn đăng ký,
+   * trạng thái `configured=false`, tạo video / đăng nhập Muse trả `STUDIO_NOT_CONFIGURED`).
+   */
+  studio?: VideoStudioClient
 }
 
 /** Như `trustProxy: 1` của proxy-addr (kiểu Fastify không nhận số): chỉ tin hop đầu tiên. */
 const trustOneHop = (_address: string, hop: number): boolean => hop < 1
 
-export function buildApp({ sql, db, logger, http = {}, loginLimiter, health, events, realtime, ai, clock, connections, media, webhooks, jobs, privacy }: AppDeps): FastifyInstance {
+export function buildApp({ sql, db, logger, http = {}, loginLimiter, health, events, realtime, ai, clock, connections, media, webhooks, jobs, privacy, studio }: AppDeps): FastifyInstance {
   // Sau một hop reverse proxy (nginx): chỉ tin địa chỉ cuối của X-Forwarded-For, không tin cả chuỗi client gửi.
   const app = Fastify({ loggerInstance: logger as FastifyBaseLogger, trustProxy: http.trustProxy ? trustOneHop : false })
 
@@ -204,6 +211,18 @@ export function buildApp({ sql, db, logger, http = {}, loginLimiter, health, eve
     // Sinh ảnh AI (Story 6.3): enqueue `content.image.generate` cùng transaction → cần `jobs`.
     if (jobs) registerMediaGenerate(app, { db, cipher: aiDeps.cipher, media: mediaStores, jobs, ...(clock ? { now: clock } : {}) })
   }
+  // Xưởng video (Story 10.1): "AI viết prompt" cần `events` (gateway AI); tạo video cần `jobs` (enqueue `studio.generate`).
+  registerStudio(app, {
+    db,
+    studio: studio ?? createVideoStudioClient({}),
+    media: mediaStores,
+    jobs,
+    ai: events
+      ? { db, events, cipher: ai?.cipher ?? null, ...(ai?.openai ? { openai: ai.openai } : {}), log: logger.child({ component: 'ai' }), ...(clock ? { now: clock } : {}) }
+      : undefined,
+    log: logger.child({ component: 'studio' }),
+    now: clock,
+  })
   if (events && connections) {
     const deps: ConnectionsDeps = { ...connections, db, events, log: logger.child({ component: 'connections' }) }
     registerConnections(app, deps)

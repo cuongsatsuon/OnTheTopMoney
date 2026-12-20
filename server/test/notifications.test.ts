@@ -416,6 +416,8 @@ describe('worker thật: publish → events.notifications → thông báo; job h
         'privacy.removed_pages': async () => {},
         'privacy.retention': async () => {},
         'privacy.orphan_files': async () => {},
+        'studio.generate': async () => {},
+        'studio.sweep': async () => {},
         'events.notifications': async (job) => {
           await handleEvent(workerDeps, parseEventEnvelope(job.data))
         },

@@ -101,6 +101,10 @@ export interface QueuePayloads {
   'privacy.retention': Record<string, never>
   /** Story 9.3: dọn file Cloudinary mồ côi theo prefix. */
   'privacy.orphan_files': Record<string, never>
+  /** Story 10.1: tạo một video Xưởng video trên Muse (qua sidecar) rồi lưu Cloudinary. */
+  'studio.generate': { videoJobId: string }
+  /** Story 10.1: chốt video kẹt (`running` quá 20 phút, `queued` quá 2 giờ) thành `failed`. */
+  'studio.sweep': Record<string, never>
   /** Story 4.5: tin của chính trang chưa khớp tin nào của app — bản chuẩn hoá (dạng JSON) để thử khớp lại. */
   'inbox.echo_match': {
     pageId: string
@@ -598,6 +602,25 @@ export const QUEUES = {
     concurrency: 1,
     expireInSeconds: 900,
     cron: { expression: '0 5 * * *', tz: CRON_TZ },
+  },
+  // Module `studio` (Story 10.1, AD-25): một video Muse qua sidecar `video-studio`. KHÔNG retry — Muse có thể đã nhận
+  // lượt tạo (trừ hạn mức tài khoản) trước khi lỗi; chủ shop tự bấm tạo lại. Chống trùng bằng `UPDATE … WHERE
+  // status='queued'`. Concurrency 1: sidecar tạo tuần tự. Hạn 900 giây ≥ chờ Muse 540 (+ 90 giây của sidecar) + tải về / upload
+  // Cloudinary (handler tự đặt hạn chót ngắn hơn và chốt `failed` khi quá giờ).
+  'studio.generate': {
+    policy: 'standard',
+    retryLimit: 0,
+    concurrency: 1,
+    expireInSeconds: 900,
+    pollingIntervalSeconds: 0.5,
+  },
+  // Module `studio` (Story 10.1): mỗi 10 phút chốt job kẹt (worker chết giữa chừng / job hết hạn). Idempotent → retry 1.
+  'studio.sweep': {
+    policy: 'standard',
+    retryLimit: 1,
+    concurrency: 1,
+    expireInSeconds: 120,
+    cron: { expression: '*/10 * * * *', tz: CRON_TZ },
   },
 } as const satisfies { [N in keyof QueuePayloads]: QueueDef }
 

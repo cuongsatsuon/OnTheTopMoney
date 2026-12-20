@@ -59,6 +59,17 @@ export const ERROR_MESSAGES: Record<ErrorCode, string> = {
   AI_POLICY_BLOCKED: 'AI không tạo được nội dung này. Thử diễn đạt khác.',
   CONFIG_MISSING: 'Còn thiếu cấu hình. Hoàn tất cài đặt rồi thử lại.',
   KNOWLEDGE_TOO_LARGE: 'Kho kiến thức vượt giới hạn. Xoá bớt mục hoặc rút gọn tài liệu rồi thử lại.',
+  // Xưởng video (Story 10.1)
+  STUDIO_NOT_CONFIGURED: 'Máy chủ chưa bật Xưởng video. Đặt VIDEO_STUDIO_URL và VIDEO_STUDIO_TOKEN rồi khởi động lại.',
+  STUDIO_UNAVAILABLE: 'Không kết nối được dịch vụ tạo video. Thử lại sau ít phút.',
+  STUDIO_BUSY: 'Đang tạo nhiều video cùng lúc. Chờ video đang tạo xong rồi tạo tiếp.',
+  VIDEO_JOB_RUNNING: 'Video đang tạo — chờ xong rồi xoá.',
+  VIDEO_FAILED: 'Chưa tạo được video. Thử lại hoặc đổi prompt.',
+  MUSE_NOT_LOGGED_IN: 'Chưa đăng nhập Muse hoặc phiên đã hết. Đăng nhập lại ở thẻ Tài khoản Muse.',
+  MUSE_LOGIN_FAILED: 'Mã không đúng hoặc Muse không gửi được mã. Kiểm tra lại rồi thử lại.',
+  MUSE_LOGIN_EXPIRED: 'Mã đã hết hạn. Bấm Gửi mã để nhận mã mới.',
+  MUSE_TIMEOUT: 'Muse tạo video quá lâu. Thử lại sau ít phút.',
+  MUSE_ERROR: 'Muse đang lỗi. Thử lại sau ít phút.',
 }
 
 const FALLBACK = ERROR_MESSAGES.INTERNAL

@@ -194,6 +194,8 @@ export const AI_FEATURES = [
   'contact_summary',
   // Story 6.7: AI viết lại mô tả ảnh ở Soạn bài (model chữ).
   'image_prompt',
+  // Story 10.1: "AI viết prompt" ở Xưởng video (model chữ, prompt video tiếng Anh).
+  'studio_prompt',
 ] as const
 export const AiFeature = z.enum(AI_FEATURES)
 export type AiFeature = z.infer<typeof AiFeature>

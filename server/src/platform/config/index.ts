@@ -196,6 +196,17 @@ export const EnvSchema = z
     APP_ENCRYPTION_KEYS: EncryptionKeys.optional(),
     /** keyId trong `APP_ENCRYPTION_KEYS` dùng để mã hoá bản ghi mới. */
     APP_ENCRYPTION_ACTIVE_KEY: z.string().regex(ENCRYPTION_KEY_ID, 'chỉ gồm chữ, số, _ hoặc -').optional(),
+    /**
+     * Xưởng video (Story 10.1): URL nội bộ của sidecar `video-studio` (compose: `http://video-studio:8000`; dev:
+     * `http://127.0.0.1:8765`). Tuỳ chọn — trống thì Xưởng video báo "chưa cấu hình", phần còn lại của app chạy bình thường.
+     */
+    VIDEO_STUDIO_URL: z
+      .url({ protocol: /^https?$/ })
+      .refine((u) => !/[?#]/.test(u), 'không kèm query / fragment')
+      .transform((u) => u.replace(/\/+$/, ''))
+      .optional(),
+    /** Token chung với sidecar (header `X-Studio-Token`), ≥ 32 ký tự — `openssl rand -hex 32`. Đi cùng `VIDEO_STUDIO_URL`. */
+    VIDEO_STUDIO_TOKEN: z.string().min(32, 'ít nhất 32 ký tự').optional(),
     ...MediaEnvShape,
   })
   .superRefine((env, ctx) => {
@@ -204,6 +215,12 @@ export const EnvSchema = z
       ctx.addIssue({ code: 'custom', path: ['THREADS_APP_SECRET'], message: 'bắt buộc khi đặt THREADS_APP_ID' })
     } else if (env.THREADS_APP_SECRET && !env.THREADS_APP_ID) {
       ctx.addIssue({ code: 'custom', path: ['THREADS_APP_ID'], message: 'bắt buộc khi đặt THREADS_APP_SECRET' })
+    }
+    // Xưởng video: URL và token đi cùng nhau (mọi môi trường).
+    if (env.VIDEO_STUDIO_URL && !env.VIDEO_STUDIO_TOKEN) {
+      ctx.addIssue({ code: 'custom', path: ['VIDEO_STUDIO_TOKEN'], message: 'bắt buộc khi đặt VIDEO_STUDIO_URL' })
+    } else if (env.VIDEO_STUDIO_TOKEN && !env.VIDEO_STUDIO_URL) {
+      ctx.addIssue({ code: 'custom', path: ['VIDEO_STUDIO_URL'], message: 'bắt buộc khi đặt VIDEO_STUDIO_TOKEN' })
     }
     // Khoá chủ: đặt thì phải đủ cặp, và khoá active phải nằm trong danh sách (mọi môi trường).
     if (env.APP_ENCRYPTION_KEYS && !env.APP_ENCRYPTION_ACTIVE_KEY) {

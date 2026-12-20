@@ -1,0 +1,37 @@
+# syntax=docker/dockerfile:1
+# Image `ottm-video-studio` (Story 10.1): sidecar Python bọc client Muse không chính thức `muse_ai`. Build context =
+# thư mục video-studio/ (compose: `context: ../video-studio`), không phải gốc repo.
+#   docker compose build video-studio
+# Hai tầng: git (cài `muse-ai-private-client` từ GitHub, ghim commit trong requirements.lock) chỉ có ở tầng build.
+FROM python:3.12-slim AS build
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends git \
+ && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /src
+COPY requirements.lock pyproject.toml ./
+RUN python -m venv /opt/venv \
+ && /opt/venv/bin/pip install --no-cache-dir --disable-pip-version-check -r requirements.lock
+COPY video_studio video_studio
+RUN /opt/venv/bin/pip install --no-cache-dir --disable-pip-version-check --no-deps .
+
+FROM python:3.12-slim
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PATH=/opt/venv/bin:$PATH \
+    VIDEO_STUDIO_STATE_DIR=/data
+
+# Không chạy bằng root; /data là volume duy nhất được ghi (phiên Muse mã hoá, video chờ server lấy). Root FS chỉ đọc được
+# (compose: read_only + tmpfs /tmp).
+RUN useradd --system --uid 10001 --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin studio \
+ && mkdir -p /data \
+ && chown 10001:10001 /data \
+ && chmod 700 /data
+COPY --from=build /opt/venv /opt/venv
+
+USER 10001
+WORKDIR /data
+EXPOSE 8000
+CMD ["uvicorn", "video_studio.main:app", "--host", "0.0.0.0", "--port", "8000", "--no-server-header"]

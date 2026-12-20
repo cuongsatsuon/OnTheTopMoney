@@ -6,6 +6,8 @@
 //   lượt dọn file mồ côi; không bao giờ đụng file ngoài hai prefix đó.
 // - `MediaStore.download` (Story 6.6): server tải bytes ảnh công khai của chính cloud này (bản thu nhỏ `c_limit`) để gửi
 //   OpenAI bằng bytes — URL giao ảnh không rời server.
+// - `MediaStore.putVideo` / `deleteVideo` (Story 10.1, Xưởng video): video công khai `resource_type: video` cùng prefix
+//   `<folder>/public/`. Lượt dọn file mồ côi (Story 9.3) chỉ liệt kê ảnh / raw nên không đụng video.
 // Gọi bằng `fetch` (không SDK, như adapters/openai) để test trỏ được về Cloudinary giả (`fake.ts`). Không biết nghiệp
 // vụ, không log, không ném lỗi thô: trả `{ok:false, kind}` đã phân loại. Không bao giờ đưa api secret, chữ ký hay
 // thông báo lỗi gốc của Cloudinary vào kết quả (AD-12). Khởi tạo không gọi mạng.
@@ -61,6 +63,17 @@ export type PrivateFileMime = (typeof PRIVATE_FILE_MIMES)[number]
 /** Kích thước tối đa mỗi file [ASSUMPTION]: giới hạn ảnh/raw của gói Cloudinary Free (10 MB). */
 export const MEDIA_MAX_BYTES = 10 * 1024 * 1024
 
+/** Story 10.1: video công khai — MIME nhận. */
+export const PUBLIC_VIDEO_MIMES = ['video/mp4', 'video/webm', 'video/quicktime'] as const
+export type PublicVideoMime = (typeof PUBLIC_VIDEO_MIMES)[number]
+/**
+ * Video tối đa [ASSUMPTION]: giới hạn video của gói Cloudinary Free (100 MB) — cũng là mốc Upload API nhận trong một
+ * request (lớn hơn phải upload theo khúc, adapter không làm).
+ */
+export const VIDEO_MAX_BYTES = 100 * 1024 * 1024
+/** Upload video (tới 100 MB) lâu hơn ảnh. */
+export const VIDEO_UPLOAD_TIMEOUT_MS = 300_000
+
 export interface PutImageRequest {
   data: Uint8Array
   mime: PublicImageMime
@@ -90,6 +103,22 @@ export interface StoredImage {
 }
 
 export type PutImageResult = ({ ok: true } & StoredImage) | MediaFailure
+
+export interface PutVideoRequest {
+  data: Uint8Array
+  mime: PublicVideoMime
+}
+
+export interface StoredVideo {
+  publicId: string
+  /** `https://res.cloudinary.com/<cloud>/video/upload/v<version>/<publicId>.<format>`. */
+  url: string
+  bytes: number
+  /** Định dạng Cloudinary lưu: `mp4`, `webm`, `mov`. */
+  format: string
+}
+
+export type PutVideoResult = ({ ok: true } & StoredVideo) | MediaFailure
 export type DeleteResult = { ok: true } | MediaFailure
 export type DownloadResult = { ok: true; data: Buffer } | MediaFailure
 
@@ -109,6 +138,10 @@ export interface MediaStore {
    * đã cấu hình (khác → `INVALID_REQUEST`, không gọi mạng). Quá `MEDIA_MAX_BYTES` → `INVALID_REQUEST`.
    */
   download(url: string, options?: DownloadOptions): Promise<DownloadResult>
+  /** Story 10.1: upload video công khai vào `<folder>/public/<uuidv7>` (`resource_type: video`). Quá `VIDEO_MAX_BYTES` → `INVALID_REQUEST`. */
+  putVideo(request: PutVideoRequest): Promise<PutVideoResult>
+  /** Story 10.1: xoá video công khai (kèm xoá cache CDN). Không tồn tại → vẫn ok (idempotent). */
+  deleteVideo(publicId: string): Promise<DeleteResult>
 }
 
 /** Chỗ của một file riêng tư trên Cloudinary — caller lưu nguyên bộ này để `get`/`delete` sau. */
@@ -201,6 +234,8 @@ export interface MediaStoresOptions {
   /** Gốc API (test trỏ về server giả). */
   apiBaseUrl?: string
   uploadTimeoutMs?: number
+  /** Story 10.1: hết giờ upload video. */
+  videoUploadTimeoutMs?: number
   timeoutMs?: number
 }
 
@@ -285,6 +320,7 @@ const NOT_CONFIGURED: MediaFailure = { ok: false, kind: 'MEDIA_NOT_CONFIGURED' }
 const notConfigured = async (): Promise<MediaFailure> => ({ ...NOT_CONFIGURED })
 
 const isPublicMime = (m: string): m is PublicImageMime => (PUBLIC_IMAGE_MIMES as readonly string[]).includes(m)
+const isVideoMime = (m: string): m is PublicVideoMime => (PUBLIC_VIDEO_MIMES as readonly string[]).includes(m)
 const isPrivateMime = (m: string): m is PrivateFileMime => (PRIVATE_FILE_MIMES as readonly string[]).includes(m)
 
 const nonNegInt = (v: unknown): number | undefined =>
@@ -298,7 +334,7 @@ export function createMediaStores(config: MediaConfig, options: MediaStoresOptio
   if (!creds) {
     return {
       configured: false,
-      publicStore: { put: notConfigured, delete: notConfigured, download: notConfigured },
+      publicStore: { put: notConfigured, delete: notConfigured, download: notConfigured, putVideo: notConfigured, deleteVideo: notConfigured },
       privateStore: { put: notConfigured, get: notConfigured, delete: notConfigured },
       inventory: { prefix: (kind) => storedFilePrefix(config.CLOUDINARY_FOLDER, kind), list: notConfigured, delete: notConfigured },
     }
@@ -352,19 +388,20 @@ export function createMediaStores(config: MediaConfig, options: MediaStoresOptio
   }
 
   async function upload(
-    resourceType: 'image' | 'raw',
+    resourceType: 'image' | 'raw' | 'video',
     params: Params,
     data: Uint8Array,
     mime: string,
   ): Promise<{ ok: true; json: Json } | MediaFailure> {
-    if (data.byteLength === 0 || data.byteLength > MEDIA_MAX_BYTES) return { ok: false, kind: 'INVALID_REQUEST' }
+    const video = resourceType === 'video'
+    if (data.byteLength === 0 || data.byteLength > (video ? VIDEO_MAX_BYTES : MEDIA_MAX_BYTES)) return { ok: false, kind: 'INVALID_REQUEST' }
     const form = new FormData()
     for (const [k, v] of Object.entries(signed(params))) form.append(k, v)
     form.append('file', new Blob([new Uint8Array(data)], { type: mime }), 'upload')
-    return postForm(resourceType, 'upload', form, uploadTimeoutMs)
+    return postForm(resourceType, 'upload', form, video ? Math.max(uploadTimeoutMs, options.videoUploadTimeoutMs ?? VIDEO_UPLOAD_TIMEOUT_MS) : uploadTimeoutMs)
   }
 
-  async function destroy(resourceType: 'image' | 'raw', publicId: string, type: 'upload' | 'authenticated', invalidate: boolean): Promise<DeleteResult> {
+  async function destroy(resourceType: 'image' | 'raw' | 'video', publicId: string, type: 'upload' | 'authenticated', invalidate: boolean): Promise<DeleteResult> {
     if (!publicId) return { ok: false, kind: 'INVALID_REQUEST' }
     const form = new FormData()
     for (const [k, v] of Object.entries(signed({ public_id: publicId, type, invalidate: invalidate ? 'true' : undefined }))) form.append(k, v)
@@ -408,6 +445,21 @@ export function createMediaStores(config: MediaConfig, options: MediaStoresOptio
     },
     delete(publicId) {
       return destroy('image', publicId, 'upload', true)
+    },
+    async putVideo(request) {
+      if (!isVideoMime(request.mime)) return { ok: false, kind: 'INVALID_REQUEST' }
+      const publicId = newPublicId('public')
+      const result = await upload('video', { public_id: publicId }, request.data, request.mime)
+      if (!result.ok) return result
+      const j = result.json
+      const url = typeof j.secure_url === 'string' && j.secure_url.startsWith('https://') ? j.secure_url : undefined
+      const bytes = nonNegInt(j.bytes)
+      const format = typeof j.format === 'string' && j.format ? j.format : undefined
+      if (!url || bytes === undefined || !format) return { ok: false, kind: 'TRANSIENT', status: 200 }
+      return { ok: true, publicId: typeof j.public_id === 'string' ? j.public_id : publicId, url, bytes, format }
+    },
+    deleteVideo(publicId) {
+      return destroy('video', publicId, 'upload', true)
     },
     async download(url, opts = {}) {
       const marker = `${CLOUDINARY_DELIVERY_BASE_URL}/${creds.cloudName}/image/upload/`

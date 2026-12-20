@@ -1,0 +1,33 @@
+# Xưởng video (Story 10.1): sidecar nội bộ bọc client Muse không chính thức `muse_ai`.
+# `muse-ai-private-client` (repo minhquan130599/MuseAI-API, CHƯA có license) chỉ được CÀI làm phụ thuộc, ghim đúng
+# commit — không chép mã của nó vào repo này. Đổi commit = đọc lại diff của repo đó trước (giao thức dịch ngược).
+# Ghim 1dff220 (nhánh `web-ui`, con trực tiếp của bf964f7 trên `main`): bf964f7 KHÔNG cài được — mọi file nguồn và
+# pyproject.toml ở đó bị dính tiền tố số dòng (` 1 | …`). Mã thư viện `muse_ai/*` của 1dff220 giống hệt bf964f7 sau khi
+# bỏ tiền tố (đã so từng file, spec 10.1); 1dff220 chỉ thêm `muse_ai/web` (không dùng) và fastapi/uvicorn vào deps.
+[build-system]
+requires = ["setuptools>=69", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ottm-video-studio"
+version = "0.1.0"
+description = "Sidecar nội bộ của OnTheTopMoney: đăng nhập Muse bằng OTP, tạo video, giữ file tạm cho server tải về."
+requires-python = ">=3.11"
+dependencies = [
+  "muse-ai-private-client @ git+https://github.com/minhquan130599/MuseAI-API@1dff220f7b71d83e950cc27dca710ca09ab48462",
+  "cryptography==51.0.1",
+  "fastapi==0.168.3",
+  "uvicorn==0.58.0",
+]
+
+[project.optional-dependencies]
+dev = [
+  "pytest==9.2.0",
+  "httpx==0.29.0",
+]
+
+[tool.setuptools.packages.find]
+include = ["video_studio*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

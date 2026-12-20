@@ -196,6 +196,10 @@ Chủ shop xem hiệu suất theo trang/nhóm/nền tảng, hiệu quả AI, t�
 App đủ điều kiện Meta Live mode (chính sách, xoá dữ liệu, App Review), dữ liệu khách được xoá theo yêu cầu và theo thời hạn, backup đã được diễn tập khôi phục.
 **FRs covered:** (NFR5, NFR8, NFR9; AD-22)
 
+### Epic 10: Xưởng video (Muse)
+Chủ shop tạo video ngắn bằng Muse (Meta AI) từ mô tả + ảnh sản phẩm, để AI viết prompt video theo hồ sơ thương hiệu, và quản lý thư viện video — khu riêng, không nối vào luồng đăng bài / chiến dịch.
+**FRs covered:** (ngoài PRD — yêu cầu bổ sung của chủ dự án 2026-12; AD-25)
+
 ## Epic 1: Nền móng, đăng nhập và kết nối OpenAI
 
 Chủ shop mở app trên tên miền riêng, đăng nhập an toàn, nhập khoá OpenAI đã được kiểm, đặt hạn mức và thấy chi phí AI; app có kênh realtime và trung tâm thông báo cho mọi epic sau.
@@ -1528,3 +1532,29 @@ So that sự cố máy chủ không làm tôi mất khách và lịch đăng.
 **Given** một bản backup đêm qua và `APP_ENCRYPTION_KEYS` cất riêng
 **When** khôi phục lên một máy mới theo runbook
 **Then** app chạy lại với đủ dữ liệu, token và khoá OpenAI giải mã được; thời gian khôi phục được ghi lại trong runbook (RPO 24 giờ)
+
+## Epic 10: Xưởng video (Muse)
+
+Chủ shop tạo video ngắn bằng Muse (Meta AI) từ mô tả + ảnh sản phẩm, để AI viết prompt video theo hồ sơ thương hiệu, và quản lý thư viện video. Khu riêng (màn "Xưởng video"), không nối vào bài đăng / chiến dịch. Muse không có API chính thức: dùng client không chính thức `muse_ai` trong sidecar Python riêng (AD-25).
+
+### Story 10.1: Xưởng video — đăng nhập Muse, AI viết prompt, tạo video, thư viện
+
+As a chủ shop,
+I want tạo video ngắn từ mô tả và ảnh sản phẩm ngay trong app,
+So that tôi có video cho Reels / TikTok mà không phải mở công cụ khác.
+
+**UX:** [ASSUMPTION] màn riêng `/xuong-video` (mục "Xưởng video" ở thanh bên), EXPERIENCE.md chưa mô tả. **AD:** AD-25, AD-14, AD-7, AD-24.
+
+**Acceptance Criteria:**
+
+**Given** máy chủ đã bật sidecar (`VIDEO_STUDIO_URL` + `VIDEO_STUDIO_TOKEN`)
+**When** chủ shop nhập email tài khoản Muse → "Gửi mã" → nhập mã OTP → "Xác nhận"
+**Then** thẻ Tài khoản Muse báo "Đã đăng nhập"; phiên lưu mã hoá ở sidecar; không log email / mã / cookie
+
+**Given** ý tưởng tiếng Việt, khung hình (9:16, 1:1, 16:9), thời lượng (5/10/15 giây)
+**When** bấm "AI viết prompt"
+**Then** ô prompt nhận một prompt video tiếng Anh cụ thể (cảnh, chuyển động máy quay, ánh sáng, nhịp) theo hồ sơ thương hiệu chung của Phạm vi, kết thúc "No subtitles, no text overlay, no watermark."; tính vào hạn mức AI (`studio_prompt`)
+
+**Given** prompt + tối đa 3 ảnh tham khảo, đã đăng nhập Muse
+**When** bấm "Tạo video"
+**Then** video vào Thư viện "Đang chờ" → "Đang tạo" → "Xong" (phát thử, tải về) hoặc "Lỗi" kèm lý do; video lưu Cloudinary; xoá ở Thư viện xoá cả file

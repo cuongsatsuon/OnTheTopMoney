@@ -122,6 +122,17 @@ describe('platform/config', () => {
       expect(variablesOf({ ...dev, THREADS_APP_SECRET: 's' })).toEqual(['THREADS_APP_ID'])
     })
 
+    it('Xưởng video (Story 10.1): VIDEO_STUDIO_URL + VIDEO_STUDIO_TOKEN đi cùng nhau, token ≥ 32 ký tự, URL http(s) bỏ / cuối', () => {
+      const token = 'a'.repeat(32)
+      expect(variablesOf({ ...dev, VIDEO_STUDIO_URL: 'http://video-studio:8000' })).toEqual(['VIDEO_STUDIO_TOKEN'])
+      expect(variablesOf({ ...dev, VIDEO_STUDIO_TOKEN: token })).toEqual(['VIDEO_STUDIO_URL'])
+      expect(variablesOf({ ...dev, VIDEO_STUDIO_URL: 'http://video-studio:8000', VIDEO_STUDIO_TOKEN: 'ngan' })).toEqual(['VIDEO_STUDIO_TOKEN'])
+      expect(variablesOf({ ...dev, VIDEO_STUDIO_URL: 'ftp://x', VIDEO_STUDIO_TOKEN: token })).toEqual(['VIDEO_STUDIO_URL'])
+      expect(variablesOf({ ...dev, VIDEO_STUDIO_URL: '', VIDEO_STUDIO_TOKEN: '' })).toEqual([])
+      const parsed = parseEnv({ ...dev, VIDEO_STUDIO_URL: 'http://127.0.0.1:8765/', VIDEO_STUDIO_TOKEN: token })
+      expect(parsed.VIDEO_STUDIO_URL).toBe('http://127.0.0.1:8765')
+    })
+
     it('thông báo lỗi không chép giá trị', () => {
       expect(() => parseEnv({ ...dev, META_GRAPH_VERSION: 'bad-S3CR3T', META_VERIFY_TOKEN: 'tok-S3CR3T' })).toThrow(ConfigError)
       try {

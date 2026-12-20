@@ -7,6 +7,7 @@ import { createEventPublisher, parseEventEnvelope } from '../platform/events/ind
 import { QUEUES, createBoss, createJobSender, ensureQueues, isCriticalQueue, startWorkers } from '../platform/jobs/index.ts'
 import { createSecretCipher } from '../adapters/crypto/index.ts'
 import { createMediaStores } from '../adapters/media/index.ts'
+import { createVideoStudioClient } from '../adapters/video-studio/index.ts'
 import { gcReservations, handleAiEvent, handleAiPurge } from '../modules/ai/index.ts'
 import { handleCollectPageJob, handleCollectPostsJob, runPageMetricsCron, runPostMetricsCron } from '../modules/analytics/index.ts'
 import { campaignProductImageIds, handleCampaignsEvent, handleGenerateJob, handlePreviewJob, runCompleteCheck, runGenerateWindow } from '../modules/campaigns/index.ts'
@@ -35,6 +36,7 @@ import {
 import { handleEvent } from '../modules/notifications/index.ts'
 import { handlePrivacyEvent, resumeStalledRequests, sweepRemovedPages } from '../modules/privacy/index.ts'
 import { handleKnowledgeExtractJob, handleProfilesEvent } from '../modules/profiles/index.ts'
+import { handleGenerateJob as handleStudioGenerateJob, studioReferenceImageIds, sweepStaleVideoJobs } from '../modules/studio/index.ts'
 import { handleRouteJob, handleWebhooksPurge, markEventFailed, routeWebhookEvent, runHealthCheck } from '../modules/webhooks/index.ts'
 import { HEARTBEAT_INTERVAL_MS, writeHeartbeat } from './heartbeat.ts'
 import { resolveSweepMode, runRetention, sweepOrphanFiles } from './retention.ts'
@@ -60,6 +62,9 @@ const jobs = createJobSender(boss)
 // `CLOUDINARY_URL` → đính kèm `failed` `MEDIA_NOT_CONFIGURED`, tin vẫn vào Hộp thư. Kho công khai cho ảnh AI và cron
 // dọn ảnh bài (Story 6.3).
 const media = createMediaStores({ CLOUDINARY_URL: config.CLOUDINARY_URL, CLOUDINARY_FOLDER: config.CLOUDINARY_FOLDER })
+// Story 10.1: sidecar Xưởng video (Muse) — thiếu `VIDEO_STUDIO_URL` / `VIDEO_STUDIO_TOKEN` → job `studio.generate` chốt
+// `failed STUDIO_NOT_CONFIGURED`.
+const studio = createVideoStudioClient({ VIDEO_STUDIO_URL: config.VIDEO_STUDIO_URL, VIDEO_STUDIO_TOKEN: config.VIDEO_STUDIO_TOKEN })
 // Story 4.5: id app của chính máy chủ — echo có `app_id` khác là chủ shop trả lời ngoài app (Business Suite…).
 const appIds = [config.META_APP_ID, config.THREADS_APP_ID].filter((id): id is string => typeof id === 'string' && id !== '')
 
@@ -290,7 +295,8 @@ try {
       // Story 6.3: xoá ảnh bài không gắn vào bài nào quá 7 ngày (dòng + file Cloudinary). Story 7.7: giữ ảnh sản phẩm của
       // chiến dịch còn tồn tại (`content` không biết bảng `campaigns` — ghép ở đây).
       'content.media_gc': async () => {
-        const keep = await campaignProductImageIds(dbHandle.db)
+        // Ảnh sản phẩm của chiến dịch (Story 7.7) + ảnh tham khảo của video đang chờ / đang tạo (Story 10.1).
+        const keep = [...new Set([...(await campaignProductImageIds(dbHandle.db)), ...(await studioReferenceImageIds(dbHandle.db))])]
         const result = await gcOrphanMedia({ db: dbHandle.db, media, keep, log: logger.child({ component: 'media_gc' }) })
         if (result.deleted > 0 || result.fileErrors > 0) logger.info(result, 'content: đã dọn ảnh bài không gắn bài')
       },
@@ -342,6 +348,19 @@ try {
         logger.info(result, 'privacy: đã dọn dữ liệu theo hạn')
       },
       // Story 9.3 (AD-14): file Cloudinary không còn dòng nào tham chiếu (≥ 7 ngày tuổi, trần mỗi lượt, cầu dao).
+      // Story 10.1: một video Xưởng video (Muse qua sidecar → Cloudinary). Không retry; mọi lỗi chốt `failed` + mã.
+      'studio.generate': async (job) => {
+        const result = await handleStudioGenerateJob(
+          { db: dbHandle.db, studio, media, log: logger.child({ component: 'studio_generate' }) },
+          job as JobWithMetadata<unknown>,
+        )
+        logger.debug({ jobId: job.id, result }, 'studio.generate')
+      },
+      // Story 10.1: chốt video kẹt (worker chết giữa chừng / job hết hạn).
+      'studio.sweep': async () => {
+        const failed = await sweepStaleVideoJobs(dbHandle.db)
+        if (failed > 0) logger.warn({ failed }, 'studio: đã chốt video kẹt')
+      },
       'privacy.orphan_files': async () => {
         const result = await sweepOrphanFiles({
           db: dbHandle.db,

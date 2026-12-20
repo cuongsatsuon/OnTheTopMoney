@@ -44,6 +44,7 @@ describe('dependency-cruiser — ranh giới AD-1', () => {
       'ad6-meta-adapter-only: src/app/uses-meta.ts → src/adapters/meta/index.ts',
       'ad6-meta-adapter-only: src/modules/campaigns/meta.ts → src/adapters/meta/index.ts',
       'ad14-media-adapter-callers: src/platform/uses-media.ts → src/adapters/media/index.ts',
+      'ad25-video-studio-adapter-callers: src/modules/inbox/uses-studio.ts → src/adapters/video-studio/index.ts',
     ].sort())
   })
 

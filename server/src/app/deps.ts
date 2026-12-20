@@ -2,6 +2,7 @@
 import type { PgBoss } from 'pg-boss'
 import { createSecretCipher, type SecretCipher } from '../adapters/crypto/index.ts'
 import { createMediaStores, type MediaStores } from '../adapters/media/index.ts'
+import { createVideoStudioClient, type VideoStudioClient } from '../adapters/video-studio/index.ts'
 import { createMetaClients, type ConnectionsDeps } from '../modules/connections/index.ts'
 import type { Config } from '../platform/config/index.ts'
 import type { Db } from '../platform/db/index.ts'
@@ -23,6 +24,11 @@ export function cipherFromConfig(config: Pick<Config, 'APP_ENCRYPTION_KEYS' | 'A
 /** Kho ảnh/file Cloudinary (AD-14) từ config cho logo hồ sơ (Story 3.1); thiếu `CLOUDINARY_URL` → kho chưa cấu hình. */
 export function mediaStoresFromConfig(config: Pick<Config, 'CLOUDINARY_URL' | 'CLOUDINARY_FOLDER'>): MediaStores {
   return createMediaStores({ CLOUDINARY_URL: config.CLOUDINARY_URL, CLOUDINARY_FOLDER: config.CLOUDINARY_FOLDER })
+}
+
+/** Story 10.1: client sidecar Xưởng video; thiếu `VIDEO_STUDIO_URL` / `VIDEO_STUDIO_TOKEN` → "chưa cấu hình". */
+export function videoStudioFromConfig(config: Pick<Config, 'VIDEO_STUDIO_URL' | 'VIDEO_STUDIO_TOKEN'>): VideoStudioClient {
+  return createVideoStudioClient({ VIDEO_STUDIO_URL: config.VIDEO_STUDIO_URL, VIDEO_STUDIO_TOKEN: config.VIDEO_STUDIO_TOKEN })
 }
 
 /** Phần `ai` của `buildApp` cho entrypoint thật. */

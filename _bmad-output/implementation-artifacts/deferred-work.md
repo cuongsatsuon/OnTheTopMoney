@@ -391,3 +391,24 @@
 - source_spec: `spec-7-8-ke-hoach-noi-dung-da-dang.md`
   summary: Lời gọi kế hoạch một trang lô 9 bài (~5–7k token ra) có thể chạm `RESPONSE_TIMEOUT_MS` 120 giây với model chậm / có suy luận → gateway coi là có thể đã tính tiền → cả lô `failed` (mất tiền, bài viết theo chủ đề như cũ). Thời gian kế hoạch (≤ 120 giây × số vòng 3 trang) cũng cộng vào lô 900 giây của `campaigns.generate`. Nếu đo thật thấy chậm: chia lời gọi theo ≤ 4–5 bài, hoặc timeout riêng cho lời gọi kế hoạch.
   evidence: `content/slot-plans.ts` `planPage` (một `generateText` mỗi trang), `adapters/openai/index.ts` `RESPONSE_TIMEOUT_MS = 120_000`, `platform/jobs/queues.ts` `campaigns.generate.expireInSeconds = 900`, `campaigns/generate.ts` `GENERATE_BATCH = 9` (tần suất `3_per_day` × cửa sổ 3 ngày = 9 bài một trang).
+- source_spec: `spec-10-1-xuong-video.md`
+  summary: Thử thật với tài khoản Muse (chủ shop tự làm — agent không đăng nhập / gửi OTP / gọi Muse): đăng nhập OTP qua web, phiên còn sau khi khởi động lại container (cookie mã hoá giải mã được), tạo video không / có ảnh tham khảo (Muse giữ đúng sản phẩm?), khung hình / thời lượng chỉ nói trong prompt có được Muse tôn trọng không, thời gian tạo thực tế so với `MUSE_WAIT_SEC` 540 giây, định dạng / kích thước file (≤ 100MB Cloudinary Free), `fl_attachment` tải về được.
+  evidence: Chỉ có test với Muse giả (`video-studio/tests`, `server/test/studio*.test.ts`). Lời gọi Muse ở `video-studio/video_studio/app.py` (`generate`, `auth_*`).
+- source_spec: `spec-10-1-xuong-video.md`
+  summary: Commit client Muse ghim `1dff220` nằm trên nhánh `web-ui` của repo không license (commit `bf964f7` của `main` không cài được vì file có tiền tố số dòng). Nhánh bị xoá / force-push → build image `video-studio` lỗi. Nếu xảy ra: trỏ sang commit tương đương mới, hoặc giữ một bản fork riêng (vẫn không chép mã vào repo này).
+  evidence: `video-studio/pyproject.toml`, `video-studio/requirements.lock`.
+- source_spec: `spec-10-1-xuong-video.md`
+  summary: Chưa có: dùng video Xưởng cho bài đăng (Reels / video post), sự kiện realtime cho job (đang polling 5 giây), huỷ video đang tạo, tạo lại từ thẻ lỗi một chạm, hiển thị hạn mức tài khoản Muse, chọn nhiều video một lượt (`minVideos`).
+  evidence: Phạm vi MVP do chủ dự án chọn (video từ mô tả + ảnh, AI viết prompt, thư viện).
+- source_spec: `spec-10-1-xuong-video.md`
+  summary: (Review lượt 1) Video Cloudinary có thể mồ côi: worker chết / bị dừng sau khi đã `putVideo` một phần nhưng trước khi ghi `done` → job bị chốt kẹt `failed` nhưng file video còn trên Cloudinary (lượt dọn mồ côi Story 9.3 chỉ liệt kê `image` / `raw`). Hiếm (deploy đúng lúc upload). Nếu cần: ghi `publicId` vào dòng ngay sau mỗi upload (cột `videos` của job `running`) để sweep / xoá dọn được, hoặc cho lượt dọn mồ côi liệt kê thêm `resource_type: video` dưới `<folder>/public/`.
+  evidence: `modules/studio/jobs.ts` `handleGenerateJob` (giữ `uploaded` trong bộ nhớ tới khi ghi `done`), `sweepStaleVideoJobs` (chỉ đổi trạng thái), `worker/retention.ts` `sweepOrphanFiles`.
+- source_spec: `spec-10-1-xuong-video.md`
+  summary: (Review lượt 1) `putVideo` không nhận `signal` của job: hạn chót 870 giây không cắt được một lượt upload đang chạy (hạn riêng 300 giây) → lượt có thể kéo tới ~1.170 giây, quá hạn queue 900 giây (pg-boss coi job hết hạn; handler vẫn chạy tiếp, dòng vẫn được ghi đúng vì ngưỡng kẹt 20 phút lớn hơn). Nếu cần: thêm `signal` vào `MediaStore.putVideo` → `postForm`.
+  evidence: `adapters/media/index.ts` `upload` / `VIDEO_UPLOAD_TIMEOUT_MS`, `modules/studio/jobs.ts` `GENERATE_DEADLINE_MS`.
+- source_spec: `spec-10-1-xuong-video.md`
+  summary: (Review lượt 1) Sidecar không lưu lại cookie Muse sau `auth_check` / tạo video: nếu Muse xoay vòng cookie phiên khi dùng, phiên đã lưu có thể hết sớm hơn (chủ shop phải đăng nhập OTP lại thường hơn). Kiểm khi thử thật; nếu đúng: `save_cookies()` sau `check_logged_in` thành công và sau `generate_video`.
+  evidence: `video-studio/video_studio/app.py` `check_logged_in`, `generate` (chỉ `auth_confirm` gọi `save_cookies`).
+- source_spec: `spec-10-1-xuong-video.md`
+  summary: (Review lượt 1) Lặt vặt sidecar / cấu hình: (a) `GET /auth/status` đọc lượt chờ mã không qua `auth_lock` — đúng lúc hết hạn 10 phút mà `/auth/confirm` đang chạy thì phiên HTTP của lượt bị đóng giữa chừng → 502 `MUSE_ERROR` (bấm Gửi mã lại). (b) Server tạm dừng lượt tạo (hạn chót / worker dừng) trong lúc sidecar còn chạy: file Muse ghi sau lời `DELETE /files` còn nằm tới lượt tạo kế tiếp dọn (> 3 ngày). (c) Sidecar `strip()` token còn server thì không; token < 32 ký tự trong `deploy/.env` làm api / worker không khởi động (không chỉ Xưởng video) — runbook đã hướng dẫn `openssl rand -hex 32`.
+  evidence: `video-studio/video_studio/app.py` `current_pending` / `prune_outputs`, `video_studio/settings.py` `from_env`, `server/src/platform/config/index.ts` `VIDEO_STUDIO_TOKEN`.

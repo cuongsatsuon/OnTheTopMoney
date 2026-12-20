@@ -66,6 +66,13 @@ export const FAKE_JPEG = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 
 /** Đầu file WebP (RIFF....WEBP). */
 export const FAKE_WEBP = Buffer.concat([Buffer.from('RIFF'), Buffer.from([0x1a, 0, 0, 0]), Buffer.from('WEBPVP8 '), Buffer.alloc(14)])
 
+/** Story 10.1: video MP4 / MOV (hộp `ftyp` ở byte 4) hoặc WebM (EBML) theo magic bytes; không phải video → `undefined`. */
+function sniffVideo(data: Buffer): string | undefined {
+  if (data.length >= 12 && data.toString('latin1', 4, 8) === 'ftyp') return data.toString('latin1', 8, 10) === 'qt' ? 'mov' : 'mp4'
+  if (data.length >= 4 && data.readUInt32BE(0) === 0x1a45dfa3) return 'webm'
+  return undefined
+}
+
 /** Định dạng ảnh theo magic bytes (như Cloudinary); không phải ảnh → `undefined`. */
 function sniffImage(data: Buffer): { format: string; width: number; height: number } | undefined {
   if (data.length >= 24 && data.subarray(0, 8).equals(Buffer.from('89504e470d0a1a0a', 'hex'))) {
@@ -130,7 +137,7 @@ export function createFakeCloudinary(options: FakeCloudinaryOptions): FakeCloudi
   async function handleApi(method: string, path: string, params: Record<string, string>, file: Blob | undefined): Promise<Response> {
     const [cloud, resourceType, action, ...extra] = path.split('/')
     if (cloud !== options.cloudName || extra.length > 0) return apiError(401, 'Invalid cloud_name')
-    if (resourceType !== 'image' && resourceType !== 'raw') return apiError(400, 'Invalid resource type')
+    if (resourceType !== 'image' && resourceType !== 'raw' && resourceType !== 'video') return apiError(400, 'Invalid resource type')
     const denied = checkAuth(params)
     if (denied) return denied
     const type = params.type === 'authenticated' ? 'authenticated' : params.type === undefined || params.type === 'upload' ? 'upload' : undefined
@@ -148,6 +155,9 @@ export function createFakeCloudinary(options: FakeCloudinaryOptions): FakeCloudi
         format = params.format || sniffed.format
         width = sniffed.width
         height = sniffed.height
+      } else if (resourceType === 'video') {
+        format = sniffVideo(data) ?? null
+        if (!format) return apiError(400, 'Invalid video file')
       }
       version += 1
       const asset: FakeCloudinaryAsset = { publicId: params.public_id, resourceType, type, format, data, width, height, version, createdAt: options.now?.() ?? new Date() }

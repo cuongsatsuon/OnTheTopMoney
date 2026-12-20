@@ -30,6 +30,7 @@ cấu hình `deploy/nginx.conf.example`; docker compose không cài, không sử
 | `api` | REST, SSE, webhook, OAuth | `127.0.0.1:API_HOST_PORT` (chỉ máy chủ) |
 | `worker` | job nền, cron | không |
 | `postgres` | Postgres 18, dữ liệu ở volume `pgdata` | không |
+| `video-studio` | Xưởng video (tuỳ chọn, profile `studio`): sidecar Python gọi Muse, chỉ api/worker gọi được (mục 11) | không |
 
 Dữ liệu: volume Docker `pgdata` (DB). Ảnh (bài đăng, logo) và file (kho kiến thức, đính kèm) nằm trên
 **Cloudinary** (mục 1.5), không lưu trên máy chủ. Build web nằm trong image `ottm-web:<tag>` (không có thư mục web trên
@@ -792,6 +793,7 @@ Xong thì bỏ các dòng trên khỏi `server/.env` để quay lại dev thư�
 | Xuất bản web (chế độ tách) | `VITE_API_ORIGIN=https://api.example.com HOSTINGER_SSH=… HOSTINGER_PATH=… ./deploy/hostinger/publish-web-hostinger.sh` (ở gốc repo, mục 8.4) |
 | Kiểm web (chế độ tách) | `./deploy/hostinger/check-htaccess.sh https://app.example.com https://api.example.com` (ở gốc repo) |
 | Kiểm host api (chế độ tách) | `curl -s https://api.example.com/healthz` và các lệnh ở mục 8.5 |
+| Xưởng video (tuỳ chọn) | `COMPOSE_PROFILES=web,studio` + `VIDEO_STUDIO_TOKEN`, `VIDEO_STUDIO_STATE_KEY` trong `.env`, `docker compose up -d --build`; log `docker compose logs video-studio` (mục 11) |
 
 ## 8. Chế độ tách: web trên Hostinger
 
@@ -1028,3 +1030,55 @@ Settings). Chỉ xác nhận được bằng sự kiện thật sau khi Threads 
    | Ghi chú | ______________________________________ |
 
 Xác nhận xong thì bỏ nhãn [ASSUMPTION] ở mục 6.1 và ghi kết quả vào `deploy/app-review.md` mục 8.2.
+
+## 11. Xưởng video (Muse) — tuỳ chọn
+
+Màn **Xưởng video** tạo video ngắn bằng Muse (Meta AI) từ mô tả + ảnh sản phẩm. Khu riêng: không tự đăng bài, không nối
+vào chiến dịch. Muse không có API chính thức — sidecar `video-studio` (Python, thư mục `video-studio/` của repo) cài
+client không chính thức `muse-ai-private-client` (GitHub `minhquan130599/MuseAI-API`, ghim commit trong
+`video-studio/requirements.lock`).
+
+**Rủi ro — đọc trước khi bật:**
+
+- Giao thức dò ngược, không được Meta hỗ trợ: Muse đổi là Xưởng video ngừng chạy (job báo "Muse đang lỗi") tới khi có
+  bản client mới. Phần còn lại của app không bị ảnh hưởng.
+- Tài khoản Muse có thể bị giới hạn / khoá hoặc vi phạm điều khoản của Meta — dùng tài khoản riêng cho việc này.
+- Repo client không có license: chỉ cài làm phụ thuộc lúc build image, không chép mã vào repo này.
+- Client bỏ qua bước xác thực "confidential VM" (attestation) của Muse — kênh vẫn TLS nhưng không kiểm máy chủ đầu kia
+  đúng là máy được chứng thực.
+- Phiên Muse (cookie) lưu trong volume `video_studio_data`, mã hoá bằng `VIDEO_STUDIO_STATE_KEY`. Ai có cả volume lẫn
+  khoá thì dùng được tài khoản Muse.
+
+### 11.1 Bật
+
+```bash
+cd deploy
+openssl rand -hex 32                                                              # → VIDEO_STUDIO_TOKEN
+python3 -c "import base64,os; print(base64.urlsafe_b64encode(os.urandom(32)).decode())"   # → VIDEO_STUDIO_STATE_KEY
+# sửa deploy/.env: COMPOSE_PROFILES=web,studio (web trên Hostinger: COMPOSE_PROFILES=studio), dán hai giá trị trên
+docker compose up -d --build            # build ottm-video-studio, khởi động lại api/worker với VIDEO_STUDIO_URL
+docker compose ps video-studio          # healthy
+docker compose logs --tail 20 video-studio
+```
+
+Thiếu / sai token hoặc khoá → `video-studio` thoát với log `cấu hình sai: …` (không in giá trị). Token api/worker khác
+token sidecar → màn Xưởng video báo "Không kết nối được dịch vụ tạo video", log api có `studio: sidecar không trả lời
+trạng thái` kèm `"kind":"TOKEN_REJECTED"`.
+
+### 11.2 Đăng nhập Muse
+
+Trên web: **Xưởng video › Tài khoản Muse** → nhập email tài khoản Muse → **Gửi mã** → nhập mã OTP Muse gửi qua email →
+**Xác nhận**. Mã hết hạn sau 10 phút; sai quá 5 lần phải gửi mã lại. Sidecar không log email, mã, cookie. **Đăng xuất**
+xoá phiên đã lưu. Phiên hết hạn → job báo "Chưa đăng nhập Muse", đăng nhập lại như trên.
+
+### 11.3 Vận hành
+
+- Video tạo tuần tự (một video một lúc, tối đa 3 video chờ / đang tạo). Mỗi video chờ Muse tối đa 9 phút; quá giờ → lỗi
+  "Muse tạo video quá lâu". Job không tự thử lại (Muse có thể đã trừ lượt) — bấm tạo lại.
+- Video xong được upload lên Cloudinary (`resource_type: video`, thư mục `<CLOUDINARY_FOLDER>/public/`, tối đa 100 MB mỗi
+  file); xoá ở Thư viện thì xoá cả file Cloudinary. Lượt dọn file mồ côi (mục 5) không quét video.
+- File tạm ở sidecar bị xoá ngay sau khi lên Cloudinary; thư mục sót (job lỗi giữa chừng) tự dọn sau 3 ngày.
+- Gỡ hẳn: bỏ `studio` khỏi `COMPOSE_PROFILES`, xoá hai biến, `docker compose up -d --remove-orphans`; xoá phiên Muse:
+  `docker volume rm ottm_video_studio_data` (sau khi container đã dừng).
+- Cập nhật client Muse: sửa commit trong `video-studio/pyproject.toml`, sinh lại `video-studio/requirements.lock` (lệnh ở
+  đầu file), chạy test sidecar (`video-studio/README.md`), rồi `docker compose up -d --build video-studio`.

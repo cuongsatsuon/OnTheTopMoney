@@ -68,6 +68,24 @@ export const ERROR_CODES = [
   'AI_POLICY_BLOCKED',
   'CONFIG_MISSING',
   'KNOWLEDGE_TOO_LARGE',
+  // Xưởng video (Story 10.1)
+  /** Máy chủ chưa đặt `VIDEO_STUDIO_URL` + `VIDEO_STUDIO_TOKEN`. */
+  'STUDIO_NOT_CONFIGURED',
+  /** Sidecar video-studio không trả lời / từ chối token. */
+  'STUDIO_UNAVAILABLE',
+  /** Đã có `VIDEO_ACTIVE_JOBS_MAX` video đang chờ / đang tạo. */
+  'STUDIO_BUSY',
+  /** Video đang tạo — chưa xoá được. */
+  'VIDEO_JOB_RUNNING',
+  'VIDEO_FAILED',
+  /** Chưa đăng nhập Muse / phiên Muse đã hết. */
+  'MUSE_NOT_LOGGED_IN',
+  /** Muse không gửi được mã, hoặc mã sai / hết hạn. */
+  'MUSE_LOGIN_FAILED',
+  /** Chưa bấm "Gửi mã" hoặc lượt chờ mã đã quá 10 phút / nhập sai quá 5 lần. */
+  'MUSE_LOGIN_EXPIRED',
+  'MUSE_TIMEOUT',
+  'MUSE_ERROR',
 ] as const
 export const ErrorCode = z.enum(ERROR_CODES)
 export type ErrorCode = z.infer<typeof ErrorCode>

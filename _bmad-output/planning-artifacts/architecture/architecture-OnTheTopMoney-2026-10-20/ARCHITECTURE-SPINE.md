@@ -63,6 +63,9 @@ graph TD
   inbox --> connections
   inbox --> ai
   profiles --> ai
+  studio --> content
+  studio --> profiles
+  studio --> ai
   privacy --> base
   connections --> base
   ai --> base
@@ -327,12 +330,19 @@ Kéo thả trên lịch = đổi `scheduled_at` cho target chưa `publishing`/`p
 | `content.image.generate` | standard | — | 2 | 2 |
 | `campaigns.generate` / `campaigns.preview` | stately | `campaignId` | 2 | 2 |
 | `profiles.knowledge.extract` | standard | — (chống trùng bằng `UPDATE … WHERE status='processing'`) | 2 | 1 |
+| `studio.generate` (Xưởng video, AD-25) | standard | — (chống trùng bằng `UPDATE … WHERE status='queued'`) | 0 (Muse có thể đã trừ lượt) | 1 |
 | `inbox.echo_match` (thử khớp echo) | standard, `retryDelay` 5 giây | — | 3 | 5 |
 | `connections.*`, `analytics.*`, `privacy.*`, `crypto.reencrypt` | standard | — (chống trùng bằng trạng thái bản ghi) | 3 | 2 |
 | `events.<module>` (consumer sự kiện của realtime, notifications, profiles, campaigns, ai, autoreply, privacy) | standard | — (handler idempotent, AD-3) | 5 | 5 |
-| Cron: `connections.token_check` (ngày), `webhooks.health` (5 phút), `content.requeue` (15 phút), `content.media_gc` (ngày), `campaigns.generate_window` (giờ), `campaigns.complete_check` (giờ), `analytics.post_metrics` (6 giờ), `analytics.page_metrics` (ngày), `privacy.retention` (ngày) | standard | — | 1 | 1 |
+| Cron: `connections.token_check` (ngày), `webhooks.health` (5 phút), `content.requeue` (15 phút), `content.media_gc` (ngày), `campaigns.generate_window` (giờ), `campaigns.complete_check` (giờ), `analytics.post_metrics` (6 giờ), `analytics.page_metrics` (ngày), `privacy.retention` (ngày), `studio.sweep` (10 phút) | standard | — | 1 | 1 |
 
 Job hết retry phát `job.failed`; `notifications` tạo thông báo cho queue `webhook.route`, `inbox.send`, `publish.target`, `privacy.*`.
+
+### AD-25 — Xưởng video: sidecar Muse tách biệt
+
+- **Binds:** modules/studio, adapters/video-studio, `video-studio/` (Python), deploy
+- **Prevents:** client Muse không chính thức (giao thức dò ngược, không license) lọt vào tiến trình Node; phiên Muse / OTP lộ qua log hay API; video Xưởng lẫn vào luồng bài đăng / chiến dịch.
+- **Rule:** Muse chỉ được gọi từ sidecar `video-studio` (Python, cài `muse_ai` dạng phụ thuộc git ghim commit — không chép mã). Sidecar chỉ ở mạng `backend`, không publish cổng, mọi route trừ `/health` đòi `X-Studio-Token`; phiên Muse mã hoá Fernet (`VIDEO_STUDIO_STATE_KEY`) trong volume riêng. Server gọi sidecar duy nhất qua `adapters/video-studio`, và chỉ `modules/studio` + entrypoint được import adapter này. `studio` đọc ảnh tham khảo + hồ sơ thương hiệu qua `content` / `profiles`, viết prompt qua `ai` (feature `studio_prompt`); không module nào gọi `studio`. Video lưu Cloudinary `resource_type: video`.
 
 ## Consistency Conventions
 
@@ -526,6 +536,7 @@ OnTheTopMoney/
 | Hạn mức chi phí AI 80%/100%, khoá OpenAI — Cài đặt › OpenAI | ai, settings, notifications | AD-7, AD-12, AD-3 |
 | Thông báo (Cài đặt › Thông báo) | notifications | AD-3, AD-24 |
 | Đăng nhập, bảo mật, xoá dữ liệu | app, settings, privacy, adapters/crypto | AD-19, AD-12, AD-22 |
+| Xưởng video (Muse): đăng nhập OTP, AI viết prompt, thư viện video (Epic 10) | studio, content, profiles, ai, adapters/video-studio, adapters/media | AD-25, AD-14, AD-7, AD-24 |
 
 ## Điều kiện ngoài (Meta)
 

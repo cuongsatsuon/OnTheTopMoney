@@ -13,6 +13,8 @@ module.exports = {
     analytics: ['content', 'inbox', 'connections'],
     inbox: ['connections', 'ai'],
     profiles: ['ai'],
+    // Story 10.1 (AD-25): Xưởng video — đọc ảnh tham khảo + hồ sơ thương hiệu, viết prompt qua AI. Không ai gọi studio.
+    studio: ['content', 'profiles', 'ai'],
     privacy: [],
     connections: [],
     ai: [],

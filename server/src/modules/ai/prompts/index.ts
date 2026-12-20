@@ -81,3 +81,17 @@ export {
   type ImagePromptInput,
   type ReferenceImagePromptInput,
 } from './image.ts'
+// Story 10.1: Xưởng video — "AI viết prompt" video tiếng Anh + prompt gửi Muse.
+export {
+  VIDEO_NO_TEXT,
+  VIDEO_PRESERVE_PRODUCT,
+  VIDEO_PROMPT_MAX_OUTPUT_TOKENS,
+  buildMuseVideoPrompt,
+  buildVideoPrompt,
+  cleanVideoPrompt,
+  videoPromptInput,
+  videoPromptInstructions,
+  type MuseVideoPromptInput,
+  type VideoBrand,
+  type VideoPromptContext,
+} from './video.ts'

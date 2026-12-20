@@ -11,6 +11,7 @@ import {
   connectionsOptionsFromConfig,
   mediaStoresFromConfig,
   privacyOptionsFromConfig,
+  videoStudioFromConfig,
   webhooksOptionsFromConfig,
 } from './deps.ts'
 
@@ -47,6 +48,7 @@ const app = buildApp({
   webhooks: webhooksOptionsFromConfig(config, boss),
   jobs: createJobSender(boss),
   privacy: privacyOptionsFromConfig(config),
+  studio: videoStudioFromConfig(config),
 })
 if (!config.META_VERIFY_TOKEN) logger.warn('META_VERIFY_TOKEN chưa đặt — GET /webhooks/* trả 403 (chưa xác minh được với Meta)')
 // Thiếu app secret → không verify được chữ ký webhook → POST /webhooks/* luôn 401, Meta có thể tắt subscription.

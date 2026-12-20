@@ -91,6 +91,13 @@ module.exports = {
       to: { path: '^src/adapters/media/' },
     },
     {
+      name: 'ad25-video-studio-adapter-callers',
+      severity: 'error',
+      comment: 'AD-25: adapters/video-studio (sidecar Muse) chỉ được gọi từ modules/studio và entrypoint (app/, worker/).',
+      from: { pathNot: '^src/(modules/studio|app|worker|adapters/video-studio)/' },
+      to: { path: '^src/adapters/video-studio/' },
+    },
+    {
       name: 'no-circular',
       severity: 'error',
       comment: 'Không vòng phụ thuộc.',

@@ -19,6 +19,8 @@ export const AI_FEATURE_CATEGORY: Record<AiFeature, AiCategory> = {
   contact_summary: 'content',
   // Story 6.7: viết mô tả ảnh là lượt gọi model chữ — xếp `content` (hạng mục `image` đếm theo số ảnh).
   image_prompt: 'content',
+  // Story 10.1: viết prompt video (model chữ). Video Muse không qua OpenAI — không tính vào hạn mức AI.
+  studio_prompt: 'content',
   image_generate: 'image',
 }
 
