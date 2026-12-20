@@ -1,0 +1,56 @@
+# Xưởng video đi qua VPN Mỹ (runbook mục 11.4) — Muse chặn tạo video theo IP: chỉ sidecar `video-studio` ra internet qua
+# VPN (container gluetun `muse-vpn`); api, worker, web, postgres vẫn đi mạng thường của VPS.
+#
+# Bật: trong deploy/.env đặt
+#   COMPOSE_FILE=docker-compose.yml:docker-compose.vpn.yml
+#   MUSE_VPN_PROVIDER=… (+ khoá WireGuard hoặc user/pass OpenVPN — env.production.example mục 7)
+# rồi `docker compose up -d --build`. Tắt: bỏ dòng COMPOSE_FILE rồi `docker compose up -d --remove-orphans`.
+#
+# video-studio dùng chung network namespace với muse-vpn (`network_mode: service:muse-vpn`): mọi kết nối ra ngoài của
+# sidecar đi qua tunnel; gluetun chặn mọi đường ra khác (VPN rớt = Muse không gọi được, không lộ IP VPS). api/worker vẫn gọi
+# `http://video-studio:8000` — tên `video-studio` là alias của muse-vpn trên mạng backend, cổng 8000 mở bằng
+# FIREWALL_INPUT_PORTS. File này không dùng được anchor của docker-compose.yml (`*logging`) nên ghi lại logging.
+
+services:
+  muse-vpn:
+    # Bản cố định (không `latest`): đổi bản → đọc changelog gluetun, thử `docker compose logs muse-vpn` sau khi lên.
+    image: qmcgaw/gluetun:v3.40.0
+    profiles: [studio]
+    restart: unless-stopped
+    cap_add: [NET_ADMIN]
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    environment:
+      VPN_SERVICE_PROVIDER: ${MUSE_VPN_PROVIDER:?đặt MUSE_VPN_PROVIDER trong deploy/.env (vd nordvpn, surfshark, protonvpn, mullvad, expressvpn, custom)}
+      VPN_TYPE: ${MUSE_VPN_TYPE:-wireguard}
+      # WireGuard (khuyên dùng): khoá riêng + địa chỉ do nhà cung cấp cấp.
+      WIREGUARD_PRIVATE_KEY: ${MUSE_VPN_WIREGUARD_PRIVATE_KEY:-}
+      WIREGUARD_ADDRESSES: ${MUSE_VPN_WIREGUARD_ADDRESSES:-}
+      # Chỉ khi MUSE_VPN_PROVIDER=custom (file .conf WireGuard tự có): khoá công khai + endpoint của server.
+      WIREGUARD_PUBLIC_KEY: ${MUSE_VPN_WIREGUARD_PUBLIC_KEY:-}
+      VPN_ENDPOINT_IP: ${MUSE_VPN_ENDPOINT_IP:-}
+      VPN_ENDPOINT_PORT: ${MUSE_VPN_ENDPOINT_PORT:-}
+      # OpenVPN (MUSE_VPN_TYPE=openvpn): user/pass "service credentials" của nhà cung cấp (không phải mật khẩu đăng nhập web).
+      OPENVPN_USER: ${MUSE_VPN_OPENVPN_USER:-}
+      OPENVPN_PASSWORD: ${MUSE_VPN_OPENVPN_PASSWORD:-}
+      SERVER_COUNTRIES: ${MUSE_VPN_COUNTRIES:-United States}
+      # api/worker gọi sidecar ở cổng 8000 của namespace này → chỉ mở đúng cổng đó cho mạng docker.
+      FIREWALL_INPUT_PORTS: "8000"
+      # Control server của gluetun mặc định nghe :8000 (trùng sidecar) → dời sang loopback.
+      HTTP_CONTROL_SERVER_ADDRESS: "127.0.0.1:9999"
+      TZ: Asia/Ho_Chi_Minh
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+    networks:
+      backend:
+        aliases: [video-studio]
+
+  video-studio:
+    network_mode: "service:muse-vpn"
+    networks: !reset []
+    depends_on:
+      muse-vpn:
+        condition: service_healthy

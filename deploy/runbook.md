@@ -1082,3 +1082,38 @@ xoá phiên đã lưu. Phiên hết hạn → job báo "Chưa đăng nhập Muse
   `docker volume rm ottm_video_studio_data` (sau khi container đã dừng).
 - Cập nhật client Muse: sửa commit trong `video-studio/pyproject.toml`, sinh lại `video-studio/requirements.lock` (lệnh ở
   đầu file), chạy test sidecar (`video-studio/README.md`), rồi `docker compose up -d --build video-studio`.
+
+### 11.4 Muse chặn theo IP → đi qua VPN Mỹ
+
+Muse chỉ cho tạo video từ một số nước (hiện là Mỹ): gọi từ IP VPS ở nước khác thì tạo video lỗi ngay (log sidecar:
+`kết nối máy tạo video Muse lỗi ở bước …`). Cách xử lý: cho **riêng** sidecar đi qua VPN Mỹ bằng container gluetun
+(`deploy/docker-compose.vpn.yml`); api, worker, web, postgres vẫn đi mạng thường (Meta, OpenAI, Cloudinary không đổi IP).
+
+1. Trên **máy của bạn**, bật VPN Mỹ → vào muse.ai › Settings › Data Controls › **Reset Muse**, chờ xong (theo hướng dẫn
+   của Muse cho tài khoản đã bị đánh dấu khu vực).
+2. Lấy thông tin WireGuard (khuyên dùng) hoặc OpenVPN "service credentials" ở trang quản lý của nhà cung cấp VPN. Tên nhà
+   cung cấp + biến cần đặt: wiki gluetun `setup/providers/<tên>` (github.com/qdm12/gluetun-wiki).
+3. Sửa `deploy/.env` (mẫu ở env.production.example mục 7):
+   ```bash
+   COMPOSE_FILE=docker-compose.yml:docker-compose.vpn.yml
+   MUSE_VPN_PROVIDER=nordvpn                  # tên theo gluetun
+   MUSE_VPN_WIREGUARD_PRIVATE_KEY=…           # bí mật
+   # MUSE_VPN_WIREGUARD_ADDRESSES=…           # nếu nhà cung cấp yêu cầu
+   ```
+4. Lên lại và kiểm:
+   ```bash
+   docker compose up -d --build
+   docker compose ps muse-vpn video-studio            # cả hai healthy
+   docker compose logs muse-vpn | grep -i "public ip"  # phải là IP ở United States
+   ```
+5. Màn Xưởng video › **Đăng xuất** Muse rồi đăng nhập lại (để phiên được tạo từ IP Mỹ), tạo thử một video.
+
+Ghi chú:
+
+- VPN rớt → gluetun chặn mọi đường ra của sidecar (không lộ IP VPS); job báo "Muse đang lỗi", gluetun tự nối lại.
+- `video-studio` chạy trong network namespace của `muse-vpn`: restart `muse-vpn` thì compose khởi động lại cả
+  `video-studio`. Cổng 8000 chỉ mở cho mạng docker (FIREWALL_INPUT_PORTS), không publish ra máy chủ.
+- VPS cần `/dev/net/tun` (đa số VPS KVM có sẵn; OpenVZ / LXC có thể phải bật TUN trong panel nhà cung cấp VPS).
+- IP VPN dùng chung nhiều người có thể vẫn bị Muse chặn: đổi server (`MUSE_VPN_COUNTRIES`, hoặc `SERVER_CITIES` theo
+  wiki gluetun) hoặc dùng IP riêng (dedicated IP) của nhà cung cấp.
+- Tắt: bỏ dòng `COMPOSE_FILE` trong `deploy/.env` rồi `docker compose up -d --remove-orphans`.
