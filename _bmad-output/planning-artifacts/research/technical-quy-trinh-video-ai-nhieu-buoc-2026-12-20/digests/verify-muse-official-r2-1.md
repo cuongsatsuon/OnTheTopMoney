@@ -1,0 +1,10 @@
+# Verify — Meta official Muse Video 2 docs (round 2, accessed 2026-12-20)
+Pages (no publish date shown): https://dev.meta.ai/docs/muse-video ; https://dev.meta.ai/models/muse-video ; https://dev.meta.ai/docs/skills/muse-video-2-guide.md ; https://dev.meta.ai/docs/cookbook/muse-image-video
+- Refs: ≤20 images, ≤5 videos, ≤5 audios (audio ≤128 MiB total); tags @Image1/@Video1/@Audio1 case-sensitive; previous_video referred to as "the previous video". class=capability conf=high
+- Duration 4–30 s integer, default 10; 720p only; ratios 16:9 9:16 4:3 3:4 1:1 21:9; MP4 H.264 24fps AAC; render 1–4 min; $0.08/s. conf=high
+- Extend: previous_video continues from final frame; output contains ONLY new footage → caller concatenates; prefer fewer longer extensions (drift); copying soundtrack with previous_video → invalid_request; pass character refs on every clip. conf=high
+- Multi-shot: no shot-list field; prose per-shot framing ("Shot 2 opens on @Image4"), timestamped lines "0.0–2.4 s: …", "Hard cut to …"; guide ≈ ≤16 shots/request at ~1.5 s/shot; ≥20 s clips may add jump cut. conf=high
+- Audio: dialogue in quotes with named speaker; "no speech"/"no music" (music sometimes ignored); NO language list, Vietnamese not mentioned; voice binding "speaks with the voice of @Audio1" (10–12 s WAV best); "Copy the audio from @Audio1 as is." locks lip-sync for new clips/edits, not extensions. conf=high (lang = absence finding)
+- Consistency: multi-angle character sheets (front/side/back/¾/face close-up), product sheets (front/side/back/top/graphic close-ups), made with Muse Image 2; name subjects "Name from @ImageN"; keyframes with opening/closing roles. Limits: identity "not always exactly", voices vary between clips, music tempo may not carry over; small accessories vanish; on-screen text must be written exactly. conf=high
+- Access: API + Muse Code; consumer Muse app not described on these pages; Muse Video not listed in Muse Code tiers. conf=medium
+Verifies D1#4, D2#1-#3, D3#1-#2 (independent of Runware/Segmind). Overturns nothing; refines D2#4: multi-shot via prose, not a documented field.

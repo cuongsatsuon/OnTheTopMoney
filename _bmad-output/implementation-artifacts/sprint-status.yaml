@@ -117,6 +117,7 @@ development_status:
   9-5-diễn-tập-khôi-phục-backup: backlog  # bỏ qua theo quyết định chủ dự án 2026-10-24 (giữ sao lưu tay, không backup tự động)
   epic-9-retrospective: optional
 
-  epic-10: review
+  epic-10: in-progress
   10-1-xưởng-video-muse: done
+  10-2-xưởng-video-nhiều-bước: ready-for-dev
   epic-10-retrospective: optional
