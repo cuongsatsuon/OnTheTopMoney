@@ -326,3 +326,25 @@ def test_settings_tu_env() -> None:
     with pytest.raises(SettingsError, match="VIDEO_STUDIO_STATE_KEY") as err:
         Settings.from_env({"VIDEO_STUDIO_TOKEN": TOKEN, "VIDEO_STUDIO_STATE_KEY": "khoa-sai"})
     assert "khoa-sai" not in str(err.value)
+
+
+@pytest.mark.parametrize(
+    ("mode", "detail"),
+    [
+        ("rpc", "lúc chờ video, HTTP 429, code=rate_limited"),
+        ("reset", "lúc gửi yêu cầu, ngắt luồng mã 2"),
+    ],
+)
+def test_loi_rpc_muse_log_chi_tiet_an_toan(
+    client: TestClient, muse: FakeMuse, caplog: pytest.LogCaptureFixture, mode: str, detail: str
+) -> None:
+    """Muse từ chối / ngắt lượt tạo → 502 MUSE_ERROR; log có chặng, mã HTTP, mã lỗi ngắn — không có thân phản hồi."""
+    login(client)
+    muse.generate_mode = mode
+    with caplog.at_level("WARNING"):
+        res = client.post("/generate", json=gen_body())
+    assert res.status_code == 502
+    assert res.json()["code"] == "MUSE_ERROR"
+    assert f"FakeRpcError ({detail}) sau " in caplog.text
+    assert "ảnh, prompt" in caplog.text
+    assert "secret" not in caplog.text and "secret" not in res.text

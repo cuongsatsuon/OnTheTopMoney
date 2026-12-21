@@ -23,6 +23,7 @@ import asyncio
 import base64
 import binascii
 import hmac
+import json
 import logging
 import re
 import shutil
@@ -79,6 +80,45 @@ def connect_step(exc: BaseException) -> tuple[str, str] | None:
             detail = f"HTTP {status.group(1)}" if status else f"thiếu {field.group(1)}" if field else "-"
             return step, detail
     return None
+SAFE_CODE = re.compile(r"^[A-Za-z0-9_.:-]{1,48}$")
+
+
+def rpc_detail(exc: BaseException) -> str:
+    """Chi tiết an toàn của lỗi Muse khi tạo video để log: chặng (gửi yêu cầu / chờ video), mã HTTP, mã ngắt luồng, mã lỗi
+    ngắn trong phản hồi JSON. Không bao giờ log thân phản hồi / thông báo gốc (có thể chép lại prompt, cookie)."""
+    text = str(exc)
+    parts: list[str] = []
+    if text.startswith("Hatch subscription"):
+        parts.append("lúc chờ video")
+    elif text.startswith(("Hatch stream", "Hatch RPC")):
+        parts.append("lúc gửi yêu cầu")
+    status = getattr(exc, "status", None)
+    if not isinstance(status, int):
+        found = re.search(r"HTTP (\d{3})", text)
+        status = int(found.group(1)) if found else None
+    if status is not None:
+        parts.append(f"HTTP {status}")
+    reset = re.search(r"reset code=(\d{1,6})", text)
+    if reset:
+        parts.append(f"ngắt luồng mã {reset.group(1)}")
+    body = getattr(exc, "body", None)
+    if isinstance(body, (bytes, bytearray)) and body:
+        try:
+            data = json.loads(bytes(body[:65536]).decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            data = None
+        holders = [data, data.get("error")] if isinstance(data, dict) else []
+        for holder in holders:
+            if not isinstance(holder, dict):
+                continue
+            for key in ("code", "error_code", "errorCode", "type", "status"):
+                value = holder.get(key)
+                if isinstance(value, (str, int)) and not isinstance(value, bool) and SAFE_CODE.match(str(value)):
+                    parts.append(f"{key}={value}")
+                    break
+    return ", ".join(parts) or "-"
+
+
 #: Thư mục video chưa được server lấy đi (job lỗi giữa chừng) bị dọn sau 3 ngày.
 OUTPUT_RETENTION_SECONDS = 3 * 24 * 3600
 IMAGE_MAX_BYTES = 10 * 1024 * 1024
@@ -454,7 +494,15 @@ def create_app(
                     raise StudioError(504, "MUSE_TIMEOUT", "Muse chưa trả video kịp giờ") from None
                 except Exception as exc:  # noqa: BLE001
                     shutil.rmtree(out_dir, ignore_errors=True)
-                    raise muse_error(exc, "tạo video") from None
+                    log.warning(
+                        "tạo video lỗi: %s (%s) sau %ds, %d ảnh, prompt %d ký tự",
+                        type(exc).__name__,
+                        rpc_detail(exc),
+                        int(time.monotonic() - started),
+                        len(paths),
+                        len(body.prompt),
+                    )
+                    raise StudioError(502, "MUSE_ERROR", "Muse lỗi khi tạo video") from None
                 finally:
                     try:
                         await client.close()

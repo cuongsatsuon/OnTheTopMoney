@@ -26,12 +26,21 @@ class FakeAuthError(Exception):
     pass
 
 
+class FakeRpcError(Exception):
+    """Giống `muse_ai.errors.MuseRpcError`: thông báo gốc + `status` + `body`."""
+
+    def __init__(self, message: str, *, status: int | None = None, body: bytes | None = None) -> None:
+        super().__init__(message)
+        self.status = status
+        self.body = body
+
+
 @dataclass
 class FakeMuse:
     cookie_path: Path
     valid_otp: str = "123456"
     session_ok: bool = True
-    #: `ok` | `timeout` | `auth` | `boom` | `two` | `hang` (chờ `release` rồi mới tạo như `ok`)
+    #: `ok` | `timeout` | `auth` | `boom` | `rpc` | `reset` | `two` | `hang` (chờ `release` rồi mới tạo như `ok`)
     generate_mode: str = "ok"
     release: Any = None
     send_otp_fails: bool = False
@@ -109,6 +118,14 @@ class FakeClient:
             raise FakeAuthError("expired")
         if mode == "boom":
             raise RuntimeError("HTTP 500: secret-detail cookies=['hatch_sess']")
+        if mode == "rpc":
+            raise FakeRpcError(
+                "Hatch subscription HTTP 429: b'{\"error\":{\"code\":\"rate_limited\",\"message\":\"secret prompt\"}}'",
+                status=429,
+                body=b'{"error":{"code":"rate_limited","message":"secret prompt"}}',
+            )
+        if mode == "reset":
+            raise FakeRpcError("Hatch stream reset code=2: secret reason")
         if mode == "hang":
             await self.muse.release.wait()
         out = Path(output_dir)
