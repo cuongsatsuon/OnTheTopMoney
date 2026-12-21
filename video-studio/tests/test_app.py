@@ -332,7 +332,7 @@ def test_settings_tu_env() -> None:
     ("mode", "detail"),
     [
         ("rpc", "lúc chờ video, HTTP 429, code=rate_limited"),
-        ("reset", "lúc gửi yêu cầu, ngắt luồng mã 2"),
+        ("reset", "lúc gọi Muse, ngắt luồng mã 2"),
     ],
 )
 def test_loi_rpc_muse_log_chi_tiet_an_toan(

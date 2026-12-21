@@ -23,7 +23,6 @@ import asyncio
 import base64
 import binascii
 import hmac
-import json
 import logging
 import re
 import shutil
@@ -44,6 +43,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from . import __version__
 from .concat import CLIPS_MAX, CLIPS_MIN, OUTPUT_NAME, ConcatError, ConcatTools, check_clip_url, concat_clips, default_tools, probe
+from .muse_retry import rpc_detail
 from .settings import Settings
 
 log = logging.getLogger("video_studio")
@@ -80,45 +80,6 @@ def connect_step(exc: BaseException) -> tuple[str, str] | None:
             detail = f"HTTP {status.group(1)}" if status else f"thiếu {field.group(1)}" if field else "-"
             return step, detail
     return None
-SAFE_CODE = re.compile(r"^[A-Za-z0-9_.:-]{1,48}$")
-
-
-def rpc_detail(exc: BaseException) -> str:
-    """Chi tiết an toàn của lỗi Muse khi tạo video để log: chặng (gửi yêu cầu / chờ video), mã HTTP, mã ngắt luồng, mã lỗi
-    ngắn trong phản hồi JSON. Không bao giờ log thân phản hồi / thông báo gốc (có thể chép lại prompt, cookie)."""
-    text = str(exc)
-    parts: list[str] = []
-    if text.startswith("Hatch subscription"):
-        parts.append("lúc chờ video")
-    elif text.startswith(("Hatch stream", "Hatch RPC")):
-        parts.append("lúc gửi yêu cầu")
-    status = getattr(exc, "status", None)
-    if not isinstance(status, int):
-        found = re.search(r"HTTP (\d{3})", text)
-        status = int(found.group(1)) if found else None
-    if status is not None:
-        parts.append(f"HTTP {status}")
-    reset = re.search(r"reset code=(\d{1,6})", text)
-    if reset:
-        parts.append(f"ngắt luồng mã {reset.group(1)}")
-    body = getattr(exc, "body", None)
-    if isinstance(body, (bytes, bytearray)) and body:
-        try:
-            data = json.loads(bytes(body[:65536]).decode("utf-8"))
-        except (ValueError, UnicodeDecodeError):
-            data = None
-        holders = [data, data.get("error")] if isinstance(data, dict) else []
-        for holder in holders:
-            if not isinstance(holder, dict):
-                continue
-            for key in ("code", "error_code", "errorCode", "type", "status"):
-                value = holder.get(key)
-                if isinstance(value, (str, int)) and not isinstance(value, bool) and SAFE_CODE.match(str(value)):
-                    parts.append(f"{key}={value}")
-                    break
-    return ", ".join(parts) or "-"
-
-
 #: Thư mục video chưa được server lấy đi (job lỗi giữa chừng) bị dọn sau 3 ngày.
 OUTPUT_RETENTION_SECONDS = 3 * 24 * 3600
 IMAGE_MAX_BYTES = 10 * 1024 * 1024
@@ -163,14 +124,17 @@ class MuseBackend:
 
 def default_backend(settings: Settings) -> MuseBackend:
     """`muse_ai` thật — import muộn để test không cần gói."""
-    from muse_ai import MuseAuthError, MuseClient
+    from muse_ai import MuseAuthError
 
+    from .muse_retry import resilient_client_class
     from .secure_auth import EncryptedMuseAuth
 
     fernet = settings.fernet()
+    client_class = resilient_client_class()
     return MuseBackend(
         new_auth=lambda: EncryptedMuseAuth(state_dir=settings.muse_state_dir, fernet=fernet),
-        new_client=lambda auth: MuseClient(auth, state_dir=settings.muse_state_dir),  # type: ignore[arg-type]
+        # Lần hỏi kết quả lỗi tạm (Hatch 502…) giữa lúc chờ video → thử lại thay vì bỏ cả lượt (`muse_retry.py`).
+        new_client=lambda auth: client_class(auth, state_dir=settings.muse_state_dir),
         auth_error=MuseAuthError,
     )
 
