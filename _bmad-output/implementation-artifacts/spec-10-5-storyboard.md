@@ -2,7 +2,7 @@
 title: 'Story 10.5 — Storyboard: ảnh khung đầu từng cảnh (nhân vật đã khoá + sản phẩm thật), duyệt / tạo lại / sửa từng khung; khung cảnh 1 làm ảnh mở đầu cho Tạo nhanh'
 type: 'feature'
 created: '2026-12-21'
-status: 'approved'
+status: 'done'
 route: 'dispatch'
 baseline_commit: 'f6eb5b6'
 context:
@@ -196,13 +196,13 @@ context:
 ## Tasks & Acceptance
 
 **Execution:**
-- [ ] Content: nhiều ảnh tham khảo (cột, `requestPromptImages`, job, cron) + test.
-- [ ] Shared: hợp đồng, `pickFrameRefs`, `pickMuseImages(openingFrame)`.
-- [ ] AI: prompt khung / sửa khung; dòng ảnh `frame` trong `assembleMusePrompt` + test.
-- [ ] Server: migration, `storyboard.ts`, route, dấu / duyệt / giữ, đồng bộ frames, giữ ảnh khỏi cron + test.
-- [ ] Web: bước 4, dải ảnh Muse + test helper.
-- [ ] `deferred-work.md`: đóng mục "10.5 cần nhiều ảnh tham khảo"; ghi việc còn lại.
-- [ ] `sprint-status.yaml`: `10-5-storyboard` → done.
+- [x] Content: nhiều ảnh tham khảo (cột, `requestPromptImages`, job, cron) + test.
+- [x] Shared: hợp đồng, `pickFrameRefs`, `pickMuseImages(openingFrame)`.
+- [x] AI: prompt khung / sửa khung; dòng ảnh `frame` trong `assembleMusePrompt` + test.
+- [x] Server: migration, `storyboard.ts`, route, dấu / duyệt / giữ, đồng bộ frames, giữ ảnh khỏi cron + test.
+- [x] Web: bước 4, dải ảnh Muse + test helper.
+- [x] `deferred-work.md`: đóng mục "10.5 cần nhiều ảnh tham khảo"; ghi việc còn lại.
+- [x] `sprint-status.yaml`: `10-5-storyboard` → done.
 
 **Acceptance Criteria:**
 - Given dự án đã duyệt kịch bản 4 cảnh và nhân vật, when bấm "Tạo khung cho 4 cảnh còn thiếu", then mỗi cảnh có một khung dùng chân dung đúng vai và ảnh sản phẩm thật, và mỗi thẻ ghi rõ ảnh nào đã dùng.
@@ -211,6 +211,28 @@ context:
 - Given storyboard đã duyệt, when ghép lại prompt rồi Tạo nhanh, then ảnh số 1 gửi Muse là khung cảnh 1, và prompt có dòng "opening frame".
 - Given dự án chưa làm storyboard, then Tạo nhanh vẫn chạy như 10.4.
 - Given `npm run check`, then thoát 0.
+
+## Implementation Notes
+
+**Migration:** `npm run db:generate -w server` sinh đúng một file `server/drizzle/0052_steep_madrox.sql` — `media_assets.extra_reference_ids uuid[] not null default '{}'` + chỉ mục GIN `media_assets_extra_reference_idx`, `video_projects.storyboard jsonb not null default '{"frames":[]}'`.
+
+**Kết quả `npm run check`:** thoát 0 — server 88 file / 1811 test, web 27 file / 394 test; lint chỉ còn cảnh báo cũ (`ui.tsx`, `BrandProfileForm.tsx`, `PageDetail.tsx`).
+
+**Quyết định không có sẵn trong spec:**
+- `PromptImagesInput.referenceId` đổi hẳn thành `referenceIds` (0–4; id trùng bị bỏ lặng lẽ); "Tạo cả 4 góc" (10.4) gọi `referenceIds: [front]`. Ảnh đầu vào `reference_asset_id` (giữ khoá ngoại cũ), phần còn lại vào `extra_reference_ids`. Cron dọn dùng `extra_reference_ids @> array[id]` (tương đương `= any`, dùng được chỉ mục GIN).
+- Brief không có trường "phong cách" riêng → dòng phong cách của prompt khung lấy theo kiểu video (`videoFormatLook(format)`, cùng bảng mô tả của prompt Muse); ảnh `style` đầu tiên của brief vẫn là ảnh tham khảo cuối (`pickFrameRefs`).
+- Prompt khung nêu mô tả nhận dạng (`look`) của nhân vật thư viện đã gắn (không có thì `look` của vai trong cốt truyện) cạnh dòng "Image k is «tên»".
+- Luật "không để AI tự vẽ sản phẩm": dự án có bộ ảnh sản phẩm hoặc ảnh `product` trong brief mà ảnh tham khảo của cảnh không còn ảnh sản phẩm nào sẵn sàng → "Tạo khung" / "Sửa khung" trả 400 path `storyboard` "Ảnh sản phẩm không còn — chọn lại ở bước Brief" (kiểm mọi cảnh trước khi ghi cảnh nào).
+- Duyệt storyboard: câu lỗi "Cảnh n chưa có khung" (không «»), thêm trường hợp khung đang tạo → "Khung cảnh n đang tạo — chờ xong rồi duyệt"; khung lỗi tính là chưa có khung. Mọi cảnh lỗi trả cùng lúc (mỗi cảnh một chi tiết `storyboard.frames.<i>`).
+- Chọn phương án không cần kịch bản / nhân vật đã duyệt (chỉ đổi khung đang chọn, không tốn AI); Tạo / Sửa thì cần. Route chọn phương án luôn có; route tạo / sửa chỉ đăng ký khi có `jobs` + `cipher` (như 10.4).
+- Mỗi cảnh một transaction (ô + job + khung, `UPDATE … WHERE revision`) như "Tạo cả 4 góc"; có lượt ghi xen giữa → 409, các cảnh đã ghi vẫn giữ (ghi ở `deferred-work.md`).
+- `fitFrames` chạy cả khi đọc (khung lưu lệch số cảnh, jsonb hỏng → khung rỗng) lẫn khi ghi kịch bản (PATCH, AI viết lại, "Dùng bản này"). Khung bị cắt rời dự án, không còn được giữ khỏi cron dọn.
+- Storyboard đã duyệt nhưng khung cảnh 1 không còn `ready` → không gửi khung mở đầu (các ảnh khác lên thay), như ảnh Muse 10.4.
+- `furthestStep` của danh sách dự án: `storyboard` khi đã từng duyệt storyboard mà chưa có prompt.
+- Web: bước 4 mở cùng điều kiện với Video (nhân vật đã duyệt); dấu bước: khung cũ → làm lại, đã duyệt → xong, còn lại chưa làm (bước tuỳ chọn nên không chặn Video, `initialTab` giữ nguyên). Còn ô khung `pending` (đang chọn hoặc phương án) → hỏi lại dự án mỗi 3 giây (`refetchInterval`); bản hỏi lại có `revision` cũ hơn bản đang giữ bị bỏ (đặt lại cache bằng bản đang giữ). Nút "Sửa khung" mở ô góp ý + "Gửi" (Enter cũng gửi), đếm ký tự /300. Dải phương án chỉ hiện khi có từ 2 phương án.
+- Không đổi `video-studio/`.
+
+**Chưa làm (để bên gọi):** ô `sprint-status.yaml`; thử trên trình duyệt (không chạy app dev theo yêu cầu).
 
 ## Design Notes
 
@@ -231,3 +253,18 @@ context:
 **Manual checks (Cường tự làm trên VPS, có khoá OpenAI và Muse):**
 - Dự án đã duyệt nhân vật → bước 4 → Tạo khung cho mọi cảnh → xem nhân vật có đúng mặt, sản phẩm có đúng nhãn không → Tạo lại / Sửa khung một cảnh → Duyệt storyboard.
 - Bước 5 → ghép lại prompt → Tạo nhanh. **T2:** video có mở đầu đúng như khung cảnh 1 không?
+
+## Spec Change Log
+
+### Lượt 1 (review gọn + xem trên bản dev)
+
+| Phát hiện | Mức | Xử lý |
+|-----------|-----|-------|
+| Câu ở bước Video báo "khung cảnh 1 được gửi" cả khi storyboard đã duyệt nhưng khung cảnh 1 không còn dùng được (không có trong `museImages`) | thấp | **Sửa** — `museFrameNote` kiểm `museImages[0]` là khung mở đầu; ngược lại báo "Khung cảnh 1 chưa dùng được → Muse tự dựng cảnh; tạo lại khung cảnh 1" |
+| Giữ nguyên prompt cũ sau khi duyệt storyboard; `contextOf` dùng `new Date()`; khe chạy đua cron với ảnh tham khảo phụ; path lỗi `referenceIds.0` | thấp | Để sau (`deferred-work.md`) |
+| Nhiều ảnh tham khảo (khoá, cùng transaction, thứ tự, ảnh mất → `failed`, cron `@>`), dấu khung, ≤ 4 phương án, chọn / sửa, điều kiện trước, 409, đồng bộ frames ở mọi lượt ghi kịch bản, duyệt / giữ, khung mở đầu, giữ ảnh khỏi cron, prompt «», web hỏi lại + chặn bản cũ + cập nhật cache | — | Đã kiểm, không có lỗi |
+
+Xem trên bản dev (1024px, không có Cloudinary / khoá OpenAI; gắn tay một ảnh `ready` làm chân dung "Lan" trong DB dev để duyệt được bước 3): bước 4 hiện thẻ cảnh (mốc giây, mô tả, giọng đọc, "Không có ảnh tham khảo — AI tự dựng cảnh"), nút tạo khung mờ khi AI khoá, Duyệt khi chưa có khung báo "Cảnh 1 chưa có khung", "Tới bước Video" → bước 5 ghi "Chưa duyệt storyboard → Muse tự dựng cảnh". Phần tạo / sửa / chọn khung thật chưa thử được.
+
+
+Kiểm sau sửa: `npm run check` thoát 0 (depcruise sạch 270 module; server 88 tệp / 1811 test; web 27 tệp / 394 test; lint chỉ còn cảnh báo cũ).

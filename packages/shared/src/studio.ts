@@ -12,6 +12,9 @@
 //   AI tạo 4 phương án hoặc ảnh người thật có xác nhận đồng ý, 4 góc phụ AI tạo TỪ chân dung) và bộ ảnh sản phẩm thật (trước
 //   bắt buộc, bên, cận nhãn — không cho AI vẽ lại). Dự án: bước 1 chọn bộ ảnh sản phẩm, bước 3 "Nhân vật" gắn mỗi vai với
 //   một nhân vật (`characterLinks`) rồi duyệt; ảnh gửi Muse (≤ 4) chọn theo thứ tự ưu tiên (`pickMuseImages`).
+// - Story 10.5: bước 4 STORYBOARD (tuỳ chọn) — mỗi cảnh một ảnh khung đầu do OpenAI Images (edits) vẽ từ mô tả cảnh, ảnh
+//   tham khảo = sản phẩm thật + chân dung các vai có mặt (`pickFrameRefs`); Tạo lại (giữ `VIDEO_FRAME_CANDIDATES` phương án),
+//   Sửa khung bằng một câu góp ý, chọn lại phương án, duyệt. Storyboard đã duyệt → khung cảnh 1 là ảnh số 1 gửi Muse.
 // - Video: job `studio.generate` (không retry — Muse có thể đã trừ lượt), thư viện liệt kê theo thời gian tạo.
 import { z } from 'zod'
 import { ImageErrorCode, POST_TARGETS_MAX } from './content.ts'
@@ -616,8 +619,8 @@ export function stepFingerprint(value: unknown): string {
 export const VIDEO_PROJECT_STEPS = ['brief', 'story', 'script', 'characters', 'storyboard', 'video', 'finish'] as const
 export const VideoProjectStep = z.enum(VIDEO_PROJECT_STEPS)
 export type VideoProjectStep = z.infer<typeof VideoProjectStep>
-/** Các bước đã làm (10.3: brief → video; 10.4 thêm `characters`); bước khác hiện "Sắp có". */
-export const VIDEO_PROJECT_ACTIVE_STEPS = ['brief', 'story', 'script', 'characters', 'video'] as const satisfies readonly VideoProjectStep[]
+/** Các bước đã làm (10.3: brief → video; 10.4 thêm `characters`; 10.5 thêm `storyboard`); bước khác hiện "Sắp có". */
+export const VIDEO_PROJECT_ACTIVE_STEPS = ['brief', 'story', 'script', 'characters', 'storyboard', 'video'] as const satisfies readonly VideoProjectStep[]
 
 /** Lịch sử phiên bản cốt truyện / kịch bản giữ tối đa bấy nhiêu bản. */
 export const VIDEO_VERSIONS_MAX = 10
@@ -650,9 +653,49 @@ export const VideoCharacterLinks = z
   .strict()
 export type VideoCharacterLinks = z.infer<typeof VideoCharacterLinks>
 
+/** Trạng thái một ô ảnh của thư viện (đọc từ `media_assets`): chờ tạo / dùng được / lỗi (kể cả ảnh không còn). */
+export const STUDIO_IMAGE_STATUSES = ['pending', 'ready', 'failed'] as const
+export const StudioImageStatus = z.enum(STUDIO_IMAGE_STATUSES)
+export type StudioImageStatus = z.infer<typeof StudioImageStatus>
+
+/**
+ * Một ô ảnh: `url` có khi `ready`. Ô `pending` quá `IMAGE_PENDING_MS` đọc ra `failed IMAGE_FAILED` (tạo lại được); ô không
+ * còn trong DB → `url: null, status: 'failed'`.
+ */
+export const StudioImage = z.object({
+  assetId: z.uuid(),
+  url: z.url().nullable(),
+  status: StudioImageStatus,
+  errorCode: ImageErrorCode.nullable(),
+})
+export type StudioImage = z.infer<typeof StudioImage>
+
 /** Một ảnh sẽ gửi Muse (Story 10.4) theo thứ tự, kèm nhãn tiếng Việt ("Sản phẩm — mặt trước", "Lan — chân dung"). */
 export const VideoMuseImage = z.object({ assetId: z.uuid(), url: z.url().nullable(), label: z.string() })
 export type VideoMuseImage = z.infer<typeof VideoMuseImage>
+
+/* ---------- Storyboard (Story 10.5) ---------- */
+
+/** Giữ bấy nhiêu phương án khung gần nhất mỗi cảnh (cũ hơn rời danh sách; cron dọn sau 7 ngày). */
+export const VIDEO_FRAME_CANDIDATES = 4
+/** Ảnh tham khảo tối đa mỗi khung (bằng trần ảnh vào của Images API edits). */
+export const VIDEO_FRAME_REFS_MAX = 4
+/** Câu "Sửa khung" tối đa bấy nhiêu ký tự. */
+export const VIDEO_FRAME_EDIT_MAX = 300
+
+/**
+ * Khung đầu của một cảnh (cùng thứ tự `script.scenes`). `image` = khung đang chọn; `candidates` mới nhất trước; `stale` =
+ * mô tả cảnh / người trong cảnh / khung hình / ảnh tham khảo đã đổi so với lúc tạo khung đang chọn; `refs` = ảnh tham khảo
+ * SẼ dùng nếu tạo khung lúc này (nhãn tiếng Việt).
+ */
+export const VideoFrameDto = z.object({
+  index: z.number().int().nonnegative(),
+  image: StudioImage.nullable(),
+  candidates: z.array(StudioImage),
+  stale: z.boolean(),
+  refs: z.array(VideoMuseImage),
+})
+export type VideoFrameDto = z.infer<typeof VideoFrameDto>
 
 /**
  * Một dự án video. `approved.*` chỉ `true` khi dấu đã duyệt bằng dấu hiện tại; `stale.*` = bước trước đã đổi so với lúc
@@ -673,9 +716,11 @@ export const VideoProjectDto = z.object({
   characterLinks: VideoCharacterLinks,
   /** Story 10.4: ảnh sẽ gửi Muse (≤ `VIDEO_REFERENCE_MAX`) theo thứ tự, kèm nhãn — `pickMuseImages`. */
   museImages: z.array(VideoMuseImage),
+  /** Story 10.5: một khung cho mỗi cảnh của `script.scenes`, đúng thứ tự cảnh (chưa có kịch bản → rỗng). */
+  storyboard: z.object({ frames: z.array(VideoFrameDto) }),
   revision: z.number().int().nonnegative(),
-  approved: z.object({ brief: z.boolean(), story: z.boolean(), script: z.boolean(), characters: z.boolean() }),
-  stale: z.object({ story: z.boolean(), script: z.boolean(), characters: z.boolean(), prompt: z.boolean() }),
+  approved: z.object({ brief: z.boolean(), story: z.boolean(), script: z.boolean(), characters: z.boolean(), storyboard: z.boolean() }),
+  stale: z.object({ story: z.boolean(), script: z.boolean(), characters: z.boolean(), storyboard: z.boolean(), prompt: z.boolean() }),
   storyVersions: z.array(VideoStoryVersion),
   scriptVersions: z.array(VideoScriptVersion),
   createdAt: IsoDateTime,
@@ -721,11 +766,15 @@ export const PatchVideoProjectRequest = z
 export type PatchVideoProjectRequest = z.input<typeof PatchVideoProjectRequest>
 
 /** `POST /api/v1/studio/projects/:id/approve` — duyệt một bước (kiểm chặt). */
-export const ApproveVideoProjectRequest = z.object({ revision: Revision, step: z.enum(['brief', 'story', 'script', 'characters']) }).strict()
+export const ApproveVideoProjectRequest = z
+  .object({ revision: Revision, step: z.enum(['brief', 'story', 'script', 'characters', 'storyboard']) })
+  .strict()
 export type ApproveVideoProjectRequest = z.input<typeof ApproveVideoProjectRequest>
 
 /** `POST /api/v1/studio/projects/:id/keep` — "Giữ nguyên": bước này hết "Bước trước đã đổi", không gọi AI. */
-export const KeepVideoProjectRequest = z.object({ revision: Revision, step: z.enum(['story', 'script', 'characters', 'prompt']) }).strict()
+export const KeepVideoProjectRequest = z
+  .object({ revision: Revision, step: z.enum(['story', 'script', 'characters', 'storyboard', 'prompt']) })
+  .strict()
 export type KeepVideoProjectRequest = z.input<typeof KeepVideoProjectRequest>
 
 /** `POST /api/v1/studio/projects/:id/{story|script|prompt}` — AI viết (có `feedback` và đã có bản → sửa theo góp ý). */
@@ -740,6 +789,32 @@ export type VideoAiRequest = z.input<typeof VideoAiRequest>
 /** `POST /api/v1/studio/projects/:id/restore` — lấy một phiên bản ra làm hiện tại. */
 export const RestoreVersionRequest = z.object({ revision: Revision, kind: z.enum(['story', 'script']), versionId: z.uuid() }).strict()
 export type RestoreVersionRequest = z.input<typeof RestoreVersionRequest>
+
+/** `POST /api/v1/studio/projects/:id/storyboard/frames` (Story 10.5) — mỗi cảnh (index 0-based) một ô ảnh AI mới. */
+export const GenerateFramesRequest = z
+  .object({
+    revision: Revision,
+    scenes: z
+      .array(z.number().int().nonnegative())
+      .min(1, 'Chọn ít nhất 1 cảnh')
+      .max(VIDEO_SCENES_MAX, `Tối đa ${VIDEO_SCENES_MAX} cảnh`)
+      .refine((xs) => new Set(xs).size === xs.length, 'Cảnh bị trùng'),
+  })
+  .strict()
+export type GenerateFramesRequest = z.input<typeof GenerateFramesRequest>
+
+/** `POST /api/v1/studio/projects/:id/storyboard/frames/:index/edit` — AI sửa khung đang chọn theo một câu góp ý. */
+export const EditFrameRequest = z
+  .object({
+    revision: Revision,
+    instruction: z.string().trim().min(1, 'Nhập điều cần sửa').max(VIDEO_FRAME_EDIT_MAX, `Câu sửa tối đa ${VIDEO_FRAME_EDIT_MAX} ký tự`),
+  })
+  .strict()
+export type EditFrameRequest = z.input<typeof EditFrameRequest>
+
+/** `POST /api/v1/studio/projects/:id/storyboard/frames/:index/pick` — chọn một phương án làm khung. */
+export const PickFrameRequest = z.object({ revision: Revision, assetId: z.uuid() }).strict()
+export type PickFrameRequest = z.input<typeof PickFrameRequest>
 
 /* ---------- Request / response ---------- */
 
@@ -884,23 +959,6 @@ export const VIDEO_PRODUCT_SET_NAME_MAX = 80
 /** Ô tick bắt buộc khi tải ảnh người thật. */
 export const VIDEO_CONSENT_TEXT = 'Tôi đã có sự đồng ý của người trong ảnh để dùng ảnh này tạo video AI'
 
-/** Trạng thái một ô ảnh của thư viện (đọc từ `media_assets`): chờ tạo / dùng được / lỗi (kể cả ảnh không còn). */
-export const STUDIO_IMAGE_STATUSES = ['pending', 'ready', 'failed'] as const
-export const StudioImageStatus = z.enum(STUDIO_IMAGE_STATUSES)
-export type StudioImageStatus = z.infer<typeof StudioImageStatus>
-
-/**
- * Một ô ảnh: `url` có khi `ready`. Ô `pending` quá `IMAGE_PENDING_MS` đọc ra `failed IMAGE_FAILED` (tạo lại được); ô không
- * còn trong DB → `url: null, status: 'failed'`.
- */
-export const StudioImage = z.object({
-  assetId: z.uuid(),
-  url: z.url().nullable(),
-  status: StudioImageStatus,
-  errorCode: ImageErrorCode.nullable(),
-})
-export type StudioImage = z.infer<typeof StudioImage>
-
 const angleImages = z.object({
   front: StudioImage.nullable(),
   left: StudioImage.nullable(),
@@ -1037,11 +1095,15 @@ export type PatchStudioProductSetRequest = z.input<typeof PatchStudioProductSetR
 
 const PRODUCT_IMAGE_WORD: Record<VideoProductAngle, string> = { front: 'mặt trước', side: 'mặt bên', label: 'cận nhãn' }
 
-/** Ảnh gửi Muse là gì (để prompt ghi "Image N is …"). `angle: null` = ảnh sản phẩm lấy từ brief (không rõ góc). */
+/**
+ * Ảnh gửi Muse là gì (để prompt ghi "Image N is …"). `angle: null` = ảnh sản phẩm lấy từ brief (không rõ góc). Story 10.5:
+ * `frame` = khung mở đầu (khung cảnh 1 của storyboard đã duyệt).
+ */
 export type MuseImageRole =
   | { kind: 'product'; angle: VideoProductAngle | null }
   | { kind: 'character'; key: VideoCastKey; name: string }
   | { kind: 'style' }
+  | { kind: 'frame' }
 
 export interface MuseImagePick {
   assetId: string
@@ -1058,7 +1120,12 @@ export interface MuseImageInput {
   portraits: Partial<Record<VideoCastKey, string | null>>
   /** Ảnh có trong kho và đang `ready`. */
   isReady: (assetId: string) => boolean
+  /** Story 10.5: khung cảnh 1 của storyboard đã duyệt — có và `ready` thì đứng đầu. */
+  openingFrame?: string | null | undefined
 }
+
+/** Nhãn ảnh khung mở đầu (Story 10.5). */
+export const OPENING_FRAME_LABEL = 'Khung mở đầu (cảnh 1)'
 
 /**
  * Chọn ≤ `VIDEO_REFERENCE_MAX` ảnh gửi Muse theo thứ tự ưu tiên (Story 10.4, thuần — server và web dùng chung):
@@ -1066,6 +1133,7 @@ export interface MuseImageInput {
  * `brief.references` còn lại theo thứ tự brief (bỏ ảnh vai trò `character` khi có ít nhất một vai đã gắn nhân vật). Không
  * có bộ sản phẩm → ô sản phẩm lấy lần lượt ảnh `product` của brief (như 10.3). Ảnh chưa `ready` / không còn → bỏ qua, lấy
  * ảnh kế; bỏ ảnh trùng. Ảnh `character` của brief (khi chưa vai nào gắn) gắn với vai `c1` như 10.3.
+ * Story 10.5: `openingFrame` có và `ready` → đứng đầu (nhãn `OPENING_FRAME_LABEL`), 3 chỗ còn lại theo thứ tự trên.
  */
 export function pickMuseImages(input: MuseImageInput): MuseImagePick[] {
   const out: MuseImagePick[] = []
@@ -1093,6 +1161,7 @@ export function pickMuseImages(input: MuseImageInput): MuseImagePick[] {
     const name = nameOf(key) || 'Nhân vật'
     push(input.portraits[key], `${name} — chân dung`, { kind: 'character', key, name })
   }
+  push(input.openingFrame, OPENING_FRAME_LABEL, { kind: 'frame' })
   product('front')
   portrait('c1')
   product('label')
@@ -1106,5 +1175,42 @@ export function pickMuseImages(input: MuseImageInput): MuseImagePick[] {
     } else if (r.role === 'product') push(r.assetId, 'Sản phẩm', { kind: 'product', angle: null })
     else push(r.assetId, 'Phong cách', { kind: 'style' })
   }
+  return out
+}
+
+/* ---------- Ảnh tham khảo của một khung storyboard (Story 10.5) ---------- */
+
+export type FrameRefInput = Omit<MuseImageInput, 'openingFrame'>
+
+/**
+ * Chọn ≤ `VIDEO_FRAME_REFS_MAX` ảnh tham khảo cho khung đầu của một cảnh (thuần — server và web dùng chung), theo thứ tự:
+ * 1. sản phẩm mặt trước (không có bộ → ảnh `product` đầu tiên của brief còn dùng được);
+ * 2. chân dung của người nói (`scene.speaker`);
+ * 3. chân dung các vai khác trong `scene.onScreen`, theo thứ tự `c1` → `c3`;
+ * 4. sản phẩm cận nhãn (chỉ khi có bộ);
+ * 5. ảnh brief vai trò `style` đầu tiên còn dùng được.
+ * Ảnh chưa `ready` / không còn / vai chưa gắn → bỏ qua, lấy ảnh kế; bỏ ảnh trùng. Nhãn như `pickMuseImages`.
+ */
+export function pickFrameRefs(scene: Pick<VideoSceneDraft, 'speaker' | 'onScreen'>, input: FrameRefInput): MuseImagePick[] {
+  const out: MuseImagePick[] = []
+  const used = new Set<string>()
+  const push = (assetId: string | null | undefined, label: string, role: MuseImageRole): boolean => {
+    if (out.length >= VIDEO_FRAME_REFS_MAX || !assetId || used.has(assetId) || !input.isReady(assetId)) return false
+    used.add(assetId)
+    out.push({ assetId, label, role })
+    return true
+  }
+  const portrait = (key: VideoCastKey) => {
+    const member = input.cast.find((c) => c.key === key)
+    if (!member) return
+    const name = member.name.trim() || 'Nhân vật'
+    push(input.portraits[key], `${name} — chân dung`, { kind: 'character', key, name })
+  }
+  if (input.productSet) push(input.productSet.images.front, `Sản phẩm — ${PRODUCT_IMAGE_WORD.front}`, { kind: 'product', angle: 'front' })
+  else input.brief.references.some((r) => r.role === 'product' && push(r.assetId, 'Sản phẩm', { kind: 'product', angle: null }))
+  if (scene.speaker) portrait(scene.speaker)
+  for (const key of VIDEO_CAST_KEYS) if (key !== scene.speaker && scene.onScreen.includes(key)) portrait(key)
+  if (input.productSet) push(input.productSet.images.label, `Sản phẩm — ${PRODUCT_IMAGE_WORD.label}`, { kind: 'product', angle: 'label' })
+  input.brief.references.some((r) => r.role === 'style' && push(r.assetId, 'Phong cách', { kind: 'style' }))
   return out
 }

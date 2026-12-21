@@ -365,6 +365,13 @@
       "when": 1797826083086,
       "tag": "0051_closed_drax",
       "breakpoints": true
+    },
+    {
+      "idx": 52,
+      "version": "7",
+      "when": 1797829585853,
+      "tag": "0052_steep_madrox",
+      "breakpoints": true
     }
   ]
 }

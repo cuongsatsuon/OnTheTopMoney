@@ -6,7 +6,8 @@
 // vừa được gắn có thể mất file. Lưu nháp khoá dòng ảnh `FOR KEY SHARE` (`posts.ts`) nên lệnh xoá chen vào chỉ gặp lỗi
 // khoá ngoại → bỏ qua dòng đó.
 // Story 6.6: ảnh còn ô ảnh AI trỏ tới (`reference_asset_id`, mọi trạng thái) là ảnh tham khảo đang được dùng → giữ; ô
-// con bị dọn (sau 7 ngày của chính nó) thì lượt sau mới dọn ảnh tham khảo.
+// con bị dọn (sau 7 ngày của chính nó) thì lượt sau mới dọn ảnh tham khảo. Story 10.5: ảnh nằm trong `extra_reference_ids`
+// của ô khác (ảnh tham khảo phụ, không FK) cũng là ảnh tham khảo đang dùng → giữ.
 // Story 7.7: ảnh sản phẩm của chiến dịch còn tồn tại (`campaigns.product_image_id`, khoá ngoại không cascade) → giữ. `content`
 // không biết bảng `campaigns` (AD-1): worker hỏi `campaigns` rồi truyền `keep`; khoá ngoại là lưới an toàn (chiến dịch tạo
 // chen giữa → lỗi khoá ngoại, bỏ qua). `keep` để các dòng bị khoá ngoại chặn không chiếm lô mỗi ngày.
@@ -41,8 +42,13 @@ export interface MediaGcResult {
 }
 
 const notAttached = notExists(sql`(select 1 from ${postTargetMedia} where ${postTargetMedia.mediaAssetId} = ${mediaAssets.id})`)
-/** Không ô ảnh AI nào lấy ảnh này làm ảnh tham khảo (bảng con đặt bí danh `c`; `media_assets` bên ngoài là dòng đang xét). */
-const notReference = notExists(sql`(select 1 from ${mediaAssets} c where c.reference_asset_id = ${mediaAssets.id})`)
+/**
+ * Không ô ảnh AI nào lấy ảnh này làm ảnh tham khảo — chính (`reference_asset_id`) hay phụ (`extra_reference_ids`, Story 10.5)
+ * (bảng con đặt bí danh `c`; `media_assets` bên ngoài là dòng đang xét).
+ */
+const notReference = notExists(
+  sql`(select 1 from ${mediaAssets} c where c.reference_asset_id = ${mediaAssets.id} or c.extra_reference_ids @> array[${mediaAssets.id}])`,
+)
 
 /** Lỗi khoá ngoại của Postgres (Drizzle bọc lỗi gốc trong `cause`). */
 function isForeignKeyViolation(err: unknown): boolean {

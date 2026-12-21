@@ -1,5 +1,5 @@
 // Màn dự án video `/xuong-video/du-an/:id` (Story 10.3). Dự án lưu trên server, làm tiếp lúc nào cũng được.
-// - Thanh 6 bước: 1 Brief · 2 Kịch bản · 3 Nhân vật · 4 Storyboard · 5 Video · 6 Hoàn thiện (3, 4, 6 "Sắp có"); dấu đã
+// - Thanh 6 bước: 1 Brief · 2 Kịch bản · 3 Nhân vật · 4 Storyboard · 5 Video · 6 Hoàn thiện (6 "Sắp có"); dấu đã
 //   duyệt / cần làm lại / chưa làm; chỉ mở bước sau khi các bước trước đã duyệt.
 // - Lưu tự động (800 ms, "Đang lưu… / Đã lưu"); 409 → tải lại + "Dự án vừa đổi ở nơi khác — đã tải lại". AI đang chạy →
 //   mọi ô chỉ đọc (kết quả AI ghi đè bản đang sửa nên không cho sửa song song), có nút "Dừng".
@@ -11,6 +11,8 @@
 //   phong cách. Bước 3 "Nhân vật": mỗi vai một thẻ (vai bên trái, nhân vật đã gắn bên phải: chân dung + 4 góc), "Chọn từ
 //   thư viện" / "Tạo nhân vật từ vai này" (mở màn nhân vật kèm `?du-an=`), cảnh báo thiếu góc / mô tả khác vai, "Duyệt
 //   nhân vật". Bước 5 hiện dải "Ảnh gửi Muse" (thứ tự Image 1…N).
+// - Story 10.5: bước 4 "Storyboard" (tuỳ chọn, `components/StoryboardStep.tsx`) — khung đầu từng cảnh; duyệt xong khung cảnh
+//   1 là ảnh số 1 gửi Muse. Bước 5 ghi rõ có / chưa có khung mở đầu.
 import {
   AlertTriangle,
   ArrowLeft,
@@ -79,6 +81,7 @@ import { AiLockHint } from '../components/AiLockHint'
 import { Content } from '../components/AppShell'
 import { ScreenSkeleton } from '../components/Skeleton'
 import { CharacterPickerDialog, CharacterThumbs, ProductSetDialog, StudioImageTile } from '../components/StudioLibraryParts'
+import { StoryboardStep } from '../components/StoryboardStep'
 import { JobCard } from '../components/VideoJobCard'
 import { Button, Card, CardHeader, Chip, EmptyState, Field, Input, PageHeader, Segmented, Select, Switch, Textarea, cn } from '../components/ui'
 import { isApiError } from '../lib/api'
@@ -113,6 +116,7 @@ import {
   emptyStory,
   hookPick,
   initialTab,
+  museFrameNote,
   parseSecondsInput,
   removeBeat,
   removeBriefRef,
@@ -193,7 +197,8 @@ export default function VideoProject() {
       <div className="mt-6 flex min-w-0 flex-col gap-6">
         {current === 'brief' && <BriefTab editor={editor} project={project} onNext={() => setTab('script')} />}
         {current === 'script' && <ScriptTab editor={editor} project={project} onNext={() => setTab('characters')} />}
-        {current === 'characters' && <CharactersTab editor={editor} project={project} onNext={() => setTab('video')} />}
+        {current === 'characters' && <CharactersTab editor={editor} project={project} onNext={() => setTab('storyboard')} />}
+        {current === 'storyboard' && <StoryboardStep editor={editor} project={project} onNext={() => setTab('video')} />}
         {current === 'video' && <VideoTab editor={editor} project={project} />}
       </div>
     </Content>
@@ -1187,12 +1192,20 @@ function RoleCard({
   )
 }
 
-/** Story 10.4: dải "Ảnh gửi Muse" — đúng thứ tự Image 1…N của prompt. */
+/** Story 10.4: dải "Ảnh gửi Muse" — đúng thứ tự Image 1…N của prompt. Story 10.5: kèm câu có / chưa có khung mở đầu. */
 function MuseImagesStrip({ project }: { project: VideoProjectDto }) {
-  if (!project.museImages.length) return <p className="text-xs text-muted-foreground">Không gửi kèm ảnh nào — Muse tự dựng hình theo prompt.</p>
+  const note = <p className="text-xs text-muted-foreground">{museFrameNote(project)}</p>
+  if (!project.museImages.length)
+    return (
+      <div className="flex flex-col gap-1">
+        <p className="text-xs text-muted-foreground">Không gửi kèm ảnh nào — Muse tự dựng hình theo prompt.</p>
+        {note}
+      </div>
+    )
   return (
     <div className="flex flex-col gap-2">
       <span className="text-sm font-medium">Ảnh gửi Muse ({project.museImages.length})</span>
+      {note}
       <ul className="flex flex-wrap gap-3">
         {project.museImages.map((m, i) => (
           <li key={m.assetId} className="flex w-20 flex-col gap-1">
@@ -1248,7 +1261,7 @@ function VideoTab({ editor, project }: { editor: Editor; project: VideoProjectDt
         <div className="flex flex-col gap-4 p-4 pt-0">
           {project.stale.prompt && (
             <StaleBanner
-              text="brief, cốt truyện, kịch bản, nhân vật hoặc ảnh gửi Muse đã đổi sau khi ghép prompt. Tạo nhanh bị khoá tới khi Viết lại hoặc Giữ nguyên."
+              text="brief, cốt truyện, kịch bản, nhân vật, storyboard hoặc ảnh gửi Muse đã đổi sau khi ghép prompt. Tạo nhanh bị khoá tới khi Viết lại hoặc Giữ nguyên."
               editor={editor}
               onRewrite={() => void editor.ai('prompt')}
               onKeep={() => void editor.keep('prompt')}

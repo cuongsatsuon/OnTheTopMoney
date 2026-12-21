@@ -177,4 +177,13 @@ export {
   CHARACTER_STUDIO_RULES,
   buildCharacterAnglePrompt,
   buildCharacterPortraitPrompt,
+  FRAME_EDIT_KEEP,
+  FRAME_IMAGE_SIZE,
+  FRAME_NO_TEXT,
+  VIDEO_OPENING_FRAME_LINE,
+  buildStoryboardEditPrompt,
+  buildStoryboardFramePrompt,
+  type FrameRef,
+  type StoryboardEditInput,
+  type StoryboardFrameInput,
 } from './prompts/index.ts'

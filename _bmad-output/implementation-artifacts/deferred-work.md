@@ -437,7 +437,7 @@
   summary: Story 10.4 — Thư viện nhân vật + bộ ảnh sản phẩm: bảng + màn quản lý; AI tạo chân dung rồi 4 góc (khoảng 5 góc + đoạn mô tả cố định, dùng lại mọi video); tải ảnh thật có xác nhận đồng ý; bộ ảnh sản phẩm thật (trước, bên, cận nhãn — không để AI vẽ lại); gán vai `c1`/`c2`/`c3` của dự án → nhân vật trong thư viện. Bước 3 "Nhân vật" trên thanh 6 bước đang "Sắp có". Thay luôn cách gắn tạm ảnh `character` với `c1` trong `assembleMusePrompt`.
   evidence: Kế hoạch `plan-xuong-video-quy-trinh-moi-2026-12-21.md` (bảng thứ tự, dòng 10.4); `web/src/lib/studio-project.ts` `PROJECT_BAR`; `server/src/modules/ai/prompts/video.ts` (dòng ảnh nhân vật gắn «tên» của `c1`).
 - source_spec: `spec-10-3-du-an-video-cot-truyen-kich-ban.md`
-  summary: Story 10.5 — Storyboard: ảnh khung đầu từng cảnh (nhân vật cầm sản phẩm, dùng ảnh nhân vật + sản phẩm đã khoá), duyệt / tạo lại từng khung. Phụ thuộc 10.3 + 10.4; chờ kết quả thử thật T1–T5 trước khi viết spec. Bước 4 trên thanh 6 bước đang "Sắp có".
+  summary: (ĐÃ ĐÓNG ở Story 10.5) Story 10.5 — Storyboard: ảnh khung đầu từng cảnh (nhân vật cầm sản phẩm, dùng ảnh nhân vật + sản phẩm đã khoá), duyệt / tạo lại từng khung. Đã làm: bước 4 tuỳ chọn (tạo / tạo lại giữ 4 phương án / sửa khung / chọn / duyệt), khung cảnh 1 thành ảnh số 1 gửi Muse khi storyboard đã duyệt.
   evidence: Kế hoạch `plan-xuong-video-quy-trinh-moi-2026-12-21.md` dòng 10.5; `VIDEO_PROJECT_STEPS` đã có `storyboard` (`packages/shared/src/studio.ts`).
 - source_spec: `spec-10-3-du-an-video-cot-truyen-kich-ban.md`
   summary: Story 10.6 — Video từng cảnh + ghép: prompt một cảnh (cảnh 4–8 giây, một người nói — kịch bản 10.3 đã theo luật này), job theo cảnh chạy lần lượt, ffmpeg trong sidecar để nối clip, tạo lại từng cảnh, danh sách kiểm tra dấu / khẩu hình từng cảnh. Đổi sidecar + thêm ffmpeg là việc "Ask First". Hiện bước 5 chỉ có "Tạo nhanh 1 lần" (ghi chú "Tạo từng cảnh rồi ghép sẽ có ở bản sau").
@@ -461,7 +461,7 @@
   summary: Review lượt 1 (thấp) — lưu tự động không lưu nốt khi đóng tab (`pagehide` / `beforeunload`) → mất vài trăm ms gõ cuối; lưu lỗi (429 / mạng) không tự thử lại tới lần sửa kế. Màn dự án chưa `key={id}` (đổi `:id` không reset editor — UI hiện chưa đi đường này). Lỗi duyệt hiện dưới thẻ, có thể khuất màn hình.
   evidence: `web/src/lib/studio-project.ts` (hook editor); `web/src/screens/VideoProject.tsx`.
 - source_spec: `spec-10-4-thu-vien-nhan-vat-san-pham.md`
-  summary: Story 10.5 (Storyboard) cần ảnh tham khảo NHIỀU ảnh cho một ô ảnh AI (nhân vật + sản phẩm trong cùng khung đầu): `media_assets.reference_asset_id` chỉ giữ một ảnh và job `content.image.generate` chỉ gửi một ảnh vào Images API edits. Cần thêm cột / bảng nối ảnh tham khảo (giữ khỏi cron dọn như `reference_asset_id`) và cho `requestPromptImages` nhận danh sách.
+  summary: (ĐÃ ĐÓNG ở Story 10.5 — cột `media_assets.extra_reference_ids uuid[]` (≤ 3, GIN), `requestPromptImages({referenceIds})` 0–4 ảnh, job tải đúng thứ tự, ảnh phụ mất → `failed`, cron dọn giữ ảnh phụ) Story 10.5 (Storyboard) cần ảnh tham khảo NHIỀU ảnh cho một ô ảnh AI (nhân vật + sản phẩm trong cùng khung đầu): `media_assets.reference_asset_id` chỉ giữ một ảnh và job `content.image.generate` chỉ gửi một ảnh vào Images API edits. Cần thêm cột / bảng nối ảnh tham khảo (giữ khỏi cron dọn như `reference_asset_id`) và cho `requestPromptImages` nhận danh sách.
   evidence: `server/src/modules/content/images.ts` (`requestPromptImages`, `generateImageAsset`); `server/src/modules/content/media-gc.ts`.
 - source_spec: `spec-10-4-thu-vien-nhan-vat-san-pham.md`
   summary: Thử thật thư viện trên trình duyệt (có khoá OpenAI): AI tạo 4 chân dung → chọn → Tạo cả 4 góc (5 ảnh có cùng một người không), ảnh người thật + xác nhận đồng ý, bộ ảnh sản phẩm 3 góc, bước 3 gắn nhân vật → bước 5 dải ảnh Muse → ghép prompt → Tạo nhanh; không tràn ở 1024px.
@@ -475,4 +475,16 @@
 - source_spec: `spec-10-4-thu-vien-nhan-vat-san-pham.md`
   summary: Bản dev không có Cloudinary / khoá OpenAI → chưa thử thật: tải ảnh người thật + xác nhận đồng ý, AI tạo 4 chân dung, tạo 4 góc, bộ ảnh sản phẩm, gắn nhân vật đã có ảnh rồi duyệt bước 3, dải "Ảnh gửi Muse", ghép prompt, Tạo nhanh. Thử trên VPS theo mục Manual checks.
   evidence: spec 10.4 mục Verification.
+- source_spec: `spec-10-5-storyboard.md`
+  summary: Thử thật storyboard trên VPS (có khoá OpenAI + Muse): Tạo khung cho mọi cảnh → nhân vật có đúng mặt, sản phẩm có đúng nhãn không (prompt khung ghép thẳng từ mô tả cảnh tiếng Việt, không dịch — kém thì thêm bước dịch, Ask First) → Tạo lại / Sửa khung → Duyệt storyboard → bước 5 ghép lại prompt → Tạo nhanh. **T2:** video có mở đầu đúng khung cảnh 1 không? Kết quả quyết định 10.6 gửi khung từng cảnh cho clip cảnh đó. Không tràn ở 1024px.
+  evidence: spec 10.5 mục Verification → Manual checks; `server/test/studio-storyboard.test.ts`, `web/src/lib/studio.test.ts`.
+- source_spec: `spec-10-5-storyboard.md`
+  summary: (thấp) "Tạo khung cho N cảnh" ghi từng cảnh một transaction (ô + job + khung) như "Tạo cả 4 góc" 10.4 — có lượt ghi khác xen giữa (vd lưu tự động ở tab khác) thì 409 nhưng các cảnh đã ghi trước vẫn giữ (kết quả một phần, không mất tiền oan). Khung bị cắt khi kịch bản bớt cảnh rời khỏi dự án (không phục hồi khi thêm lại cảnh) và không còn được giữ khỏi cron dọn.
+  evidence: `server/src/modules/studio/storyboard.ts` `generateStoryboardFrames`; `server/src/modules/studio/frames.ts` `fitFrames`; `server/src/modules/studio/jobs.ts` `studioKeptImageIds`.
+- source_spec: `spec-10-5-storyboard.md`
+  summary: Story 10.6 dùng khung của từng cảnh (đã duyệt) làm ảnh mở đầu cho clip của cảnh đó; hiện chỉ khung cảnh 1 được gửi (Tạo nhanh). Brief chưa có trường "phong cách" riêng — prompt khung dùng dòng phong cách theo kiểu video (`videoFormatLook`) và ảnh `style` đầu tiên của brief.
+  evidence: `server/src/modules/ai/prompts/storyboard.ts`; `packages/shared/src/studio.ts` `pickFrameRefs`.
+- source_spec: `spec-10-5-storyboard.md`
+  summary: Review lượt 1 (thấp) — (1) "Giữ nguyên" prompt cũ sau khi duyệt storyboard: khung mở đầu thành ảnh 1 nhưng prompt cũ vẫn ghi "Image 1 is the product…" → khi thử T2 nên bấm ghép lại; có thể thêm câu nhắc ở băng "đã đổi" của prompt; (2) `contextOf` tính hạn ô `pending` bằng `new Date()` thay vì `deps.now` (test đồng hồ giả lệch); (3) ảnh tham khảo phụ không có khoá ngoại → khe rất hẹp cron dọn xoá đúng lúc ô mới vừa ghi (ảnh storyboard / nhân vật đã nằm trong `keep` nên thực tế không gặp); (4) lỗi ảnh tham khảo của 10.4 đổi path `referenceId` → `referenceIds.0` (chỉ xảy ra khi chạy đua).
+  evidence: `server/src/modules/studio/projects.ts` (`keepVideoProject`, `contextOf`); `server/src/modules/content/media-gc.ts`.
 

@@ -338,8 +338,8 @@ describe('Dự án video: CRUD, lưu tự động, 409', () => {
     const p = await newProject()
     expect(p).toMatchObject({ title: 'Dự án mới', revision: 0, story: null, script: null, prompt: null, promptManual: false, storyVersions: [], scriptVersions: [] })
     expect(p.brief).toMatchObject({ productName: '', idea: '', format: 'ugc_review', voice: 'voiceover', aspect: '9:16', durationSec: 15, description: '' })
-    expect(p.approved).toEqual({ brief: false, story: false, script: false, characters: false })
-    expect(p.stale).toEqual({ story: false, script: false, characters: false, prompt: false })
+    expect(p.approved).toEqual({ brief: false, story: false, script: false, characters: false, storyboard: false })
+    expect(p.stale).toEqual({ story: false, script: false, characters: false, storyboard: false, prompt: false })
     const list = VideoProjectsResponse.parse((await api('GET', '/api/v1/studio/projects')).json()).projects
     expect(list).toEqual([{ id: p.id, title: 'Dự án mới', productName: '', step: 'brief', updatedAt: p.updatedAt }])
     expect((await project(await api('GET', P(p.id)))).id).toBe(p.id)
@@ -493,7 +493,7 @@ describe('Dự án video: duyệt, cốt truyện, kịch bản, phiên bản', 
   it('Brief đổi sau khi duyệt: bỏ duyệt brief; duyệt lại → cốt truyện "đã đổi"; Giữ nguyên → hết, không gọi AI', async () => {
     const p = await scriptApproved()
     const edited = await patch(p, { brief: { ...BRIEF, offer: 'Giảm 30%' } })
-    expect(edited.approved).toEqual({ brief: false, story: false, script: false, characters: false })
+    expect(edited.approved).toEqual({ brief: false, story: false, script: false, characters: false, storyboard: false })
     const re = await project(await call(edited, '/approve', { step: 'brief' }))
     expect(re.stale).toMatchObject({ story: true })
     const calls = openai.responseRequests.length
@@ -668,8 +668,8 @@ describe('Dự án video: ghép prompt, Tạo nhanh, Dùng lại kịch bản', 
       [0, 1.5, 'c1', ['c1']],
       [1.5, 10, '', []],
     ])
-    expect(p.approved).toEqual({ brief: false, story: false, script: false, characters: false })
-    expect(p.stale).toEqual({ story: false, script: false, characters: false, prompt: false })
+    expect(p.approved).toEqual({ brief: false, story: false, script: false, characters: false, storyboard: false })
+    expect(p.stale).toEqual({ story: false, script: false, characters: false, storyboard: false, prompt: false })
     expect(scriptIssues(p.brief, p.story, p.script!).blocking).toContain('Cảnh 1 ngắn hơn 4 giây — Muse tạo tối thiểu 4 giây')
     const [plain] = await handle.sql<{ id: string }[]>`
       insert into video_jobs (prompt, aspect, duration_sec) values (${PROMPT}, '9:16', 10) returning id`

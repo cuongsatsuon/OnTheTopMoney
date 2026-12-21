@@ -17,6 +17,7 @@ import type { Logger } from '../../platform/log/index.ts'
 import { buildMuseVideoPrompt } from '../ai/index.ts'
 import { uploadedImagesById } from '../content/index.ts'
 import { detectImageMime } from '../profiles/index.ts'
+import { frameImageIds, framesOf } from './frames.ts'
 import { isUuid, libraryImageIds } from './library.ts'
 import { videoJobs, videoProjects, type StoredStudioVideo } from './schema.ts'
 import { VIDEO_QUEUED_STALE_MS, VIDEO_RUNNING_STALE_MS } from './service.ts'
@@ -186,7 +187,9 @@ export async function sweepStaleVideoJobs(db: DbExecutor, now: Date = new Date()
 
 /**
  * Ảnh Xưởng video cron `content.media_gc` không được dọn (Story 10.4): hợp của ảnh tham khảo của video đang chờ / đang
- * tạo, `brief.references` của mọi dự án, ảnh nhân vật + bộ sản phẩm thư viện. Chỉ trả uuid hợp lệ (jsonb hỏng → bỏ).
+ * tạo, `brief.references` của mọi dự án, ảnh nhân vật + bộ sản phẩm thư viện. Story 10.5: + khung đang chọn và phương án
+ * của storyboard mọi dự án (khung bị cắt khỏi dự án khi kịch bản bớt cảnh thì không giữ). Chỉ trả uuid hợp lệ (jsonb hỏng
+ * → bỏ).
  */
 export async function studioKeptImageIds(db: DbExecutor): Promise<string[]> {
   const jobs = await db
@@ -197,6 +200,8 @@ export async function studioKeptImageIds(db: DbExecutor): Promise<string[]> {
     .selectDistinct({ id: sql<string>`jsonb_array_elements(${videoProjects.brief} -> 'references') ->> 'assetId'` })
     .from(videoProjects)
     .where(sql`jsonb_typeof(${videoProjects.brief} -> 'references') = 'array'`)
-  const ids = [...jobs.map((r) => r.id), ...briefs.map((r) => r.id), ...(await libraryImageIds(db))]
+  const boards = await db.select({ storyboard: videoProjects.storyboard }).from(videoProjects)
+  const frames = boards.flatMap((b) => frameImageIds(framesOf(b.storyboard)))
+  const ids = [...jobs.map((r) => r.id), ...briefs.map((r) => r.id), ...(await libraryImageIds(db)), ...frames]
   return [...new Set(ids.filter(isUuid))]
 }

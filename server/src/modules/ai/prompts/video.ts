@@ -10,6 +10,8 @@
 //   Story 10.4: dòng ảnh theo đúng `museImages` của dự án (`pickMuseImages`): ảnh sản phẩm ghi góc (mặt trước / mặt bên /
 //   cận nhãn) + giữ đúng logo, chữ; ảnh nhân vật ghi tên vai đã gắn. Mô tả vai cho model dịch lấy `look` / `voice` của
 //   nhân vật thư viện đã gắn (bên gọi thay vào `cast`), tên vẫn là tên vai.
+//   Story 10.5: ảnh `frame` (khung cảnh 1 của storyboard đã duyệt, luôn là ảnh 1) → dòng "opening frame": Muse bắt đầu video
+//   đúng từ khung này rồi kể tiếp.
 // - `buildMuseVideoPrompt`: prompt gửi Muse lúc tạo — prompt (ghép hoặc chủ shop tự gõ / sửa) + dòng định dạng (khung
 //   hình, thời lượng — Muse không có tham số riêng) + giữ đúng sản phẩm khi có ảnh tham khảo + không chữ / watermark.
 // Thuần, không I/O; không log prompt.
@@ -39,6 +41,8 @@ export const VIDEO_PRESERVE_PRODUCT = 'Preserve the exact product from the refer
 export const VIDEO_NO_SPEECH = 'No speech.'
 export const VIDEO_VIETNAMESE_SPEECH = 'All speech is in natural, conversational Vietnamese.'
 export const VIDEO_NO_MUSIC = 'No music.'
+/** Story 10.5: đuôi dòng ảnh khung mở đầu ("Image 1 is the opening frame — …"). */
+export const VIDEO_OPENING_FRAME_LINE = 'the opening frame — start the video from exactly this shot (same framing, people and product), then continue the story.'
 
 const ASPECT_GUIDE: Record<VideoAspect, string> = {
   '9:16': 'vertical 9:16 frame for Reels / TikTok — keep the subject centered with headroom, safe for a phone screen',
@@ -55,6 +59,9 @@ const FORMAT_LOOK: Record<VideoFormat, string> = {
   unboxing: 'unboxing: top-down and close handheld shots of hands opening the package, natural light, real tabletop',
   lifestyle: 'lifestyle moment: everyday scene of the target customer, natural colors, gentle handheld camera',
 }
+
+/** Story 10.5: phong cách hình theo kiểu video (prompt khung storyboard dùng chung). */
+export const videoFormatLook = (format: VideoFormat): string => FORMAT_LOOK[format]
 
 const oneLine = (text: string) => text.replace(/\s+/g, ' ').trim()
 const quoted = (text: string): string => `«${oneLine(text).replace(/[«»]/gu, '"')}»`
@@ -113,6 +120,7 @@ const roleOfReference = (role: VideoBrief['references'][number]['role'], leadNam
 function imageName(role: MuseImageRole): string {
   if (role.kind === 'product') return role.angle ? `product photo (${PRODUCT_ANGLE_WORD[role.angle]})` : ROLE_NAME.product
   if (role.kind === 'character') return `photo of character ${role.key}`
+  if (role.kind === 'frame') return 'opening frame (storyboard of scene 1)'
   return ROLE_NAME.style
 }
 
@@ -245,6 +253,7 @@ function imageLine(n: number, role: MuseImageRole, product: string): string {
     return `Image ${n} is the product ${product}${angle} — keep it exactly as shown, including logo and text.`
   }
   if (role.kind === 'character') return `Image ${n} is ${role.name.trim() ? quoted(role.name) : 'the presenter'} — same face, hair and outfit in every shot.`
+  if (role.kind === 'frame') return `Image ${n} is ${VIDEO_OPENING_FRAME_LINE}`
   return `Image ${n} is a style reference only.`
 }
 

@@ -87,6 +87,7 @@ export {
   VIDEO_NO_MUSIC,
   VIDEO_NO_SPEECH,
   VIDEO_NO_TEXT,
+  VIDEO_OPENING_FRAME_LINE,
   VIDEO_PRESERVE_PRODUCT,
   VIDEO_PROMPT_MAX_OUTPUT_TOKENS,
   VIDEO_SCENES_FIELD_MAX,
@@ -97,6 +98,7 @@ export {
   parseVideoScenesOutput,
   videoScenesInput,
   videoScenesInstructions,
+  videoFormatLook,
   videoScenesOutputSchema,
   type AssembleMusePromptInput,
   type MuseVideoPromptInput,
@@ -133,3 +135,14 @@ export {
   buildCharacterAnglePrompt,
   buildCharacterPortraitPrompt,
 } from './character.ts'
+// Story 10.5: ảnh khung storyboard Xưởng video — tạo khung từ mô tả cảnh + ảnh tham khảo, sửa khung (thuần, không model chữ).
+export {
+  FRAME_EDIT_KEEP,
+  FRAME_IMAGE_SIZE,
+  FRAME_NO_TEXT,
+  buildStoryboardEditPrompt,
+  buildStoryboardFramePrompt,
+  type FrameRef,
+  type StoryboardEditInput,
+  type StoryboardFrameInput,
+} from './storyboard.ts'

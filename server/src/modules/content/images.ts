@@ -23,6 +23,9 @@
 // - Story 10.4: `requestPromptImages` — ô ảnh từ prompt dựng sẵn của module khác (Xưởng video: chân dung / góc nhân vật),
 //   cùng kiểm trước + cùng transaction ghi ô + enqueue như trên; payload job thêm `size` (có thì dùng, không thì như cũ).
 //   Bên gọi ghi thêm dữ liệu của mình trong CÙNG transaction qua `onWrite` (lỗi → không ô nào, không job nào).
+// - Story 10.5: ô ảnh AI nhận tối đa `PROMPT_IMAGE_REFS_MAX` ảnh tham khảo (`referenceIds`: ảnh 1 → `reference_asset_id`,
+//   còn lại → `extra_reference_ids`). Job tải mọi ảnh theo thứ tự rồi gửi gateway `references`; một ảnh không còn → ô
+//   `failed IMAGE_FAILED` như ảnh tham khảo chính.
 // `ai` không chạm `media_assets` (gateway chỉ trả bytes + ghi `ai_usage`). Không log prompt / mô tả.
 import {
   IMAGE_GENERATE_COUNT,
@@ -95,44 +98,61 @@ async function assertCanGenerate(deps: RequestImagesDeps): Promise<void> {
   }
 }
 
-/** Khoá dòng ảnh tham khảo tới hết transaction (cron dọn / xoá theo yêu cầu không xoá chen giữa lúc kiểm và lúc ghi ô). */
-async function lockReference(tx: DbExecutor, referenceId: string): Promise<void> {
+/**
+ * Khoá dòng ảnh tham khảo tới hết transaction (cron dọn / xoá theo yêu cầu không xoá chen giữa lúc kiểm và lúc ghi ô).
+ * Ảnh không còn / chưa `ready` → 400 `VALIDATION_FAILED` tại `path`.
+ */
+async function lockReference(tx: DbExecutor, referenceId: string, path: (string | number)[] = ['referenceId']): Promise<void> {
   const [ref] = await tx.select({ status: mediaAssets.status }).from(mediaAssets).where(eq(mediaAssets.id, referenceId)).for('key share')
   if (!ref || ref.status !== 'ready') {
     const message = ref ? REFERENCE_VALIDATION.notReady : REFERENCE_VALIDATION.missing
-    throw new AppError('VALIDATION_FAILED', 400, { message, details: [{ path: ['referenceId'], message }] })
+    throw new AppError('VALIDATION_FAILED', 400, { message, details: [{ path, message }] })
   }
 }
+
+/** Story 10.5: số ảnh tham khảo tối đa của một ô ảnh AI (trần ảnh vào của Images API edits). */
+export const PROMPT_IMAGE_REFS_MAX = 4
 
 /** Ô ảnh từ prompt dựng sẵn (Story 10.4). */
 export interface PromptImagesInput {
   /** Prompt hoàn chỉnh (tiếng Anh) — lưu ở `media_assets.prompt`. */
   prompt: string
-  /** Ảnh tham khảo (Images API edits); phải `ready`. */
-  referenceId?: string | null | undefined
+  /**
+   * Story 10.5: ảnh tham khảo theo thứ tự gửi Images API edits (0–`PROMPT_IMAGE_REFS_MAX`, trùng thì bỏ); mọi ảnh phải
+   * `ready`. Ảnh 1 → `reference_asset_id`, còn lại → `extra_reference_ids`.
+   */
+  referenceIds?: readonly string[] | undefined
   count: number
   /** Kích thước ảnh — đi theo payload job (không theo Cài đặt). */
   size: ImageSize
 }
 
 /**
- * Story 10.4: ghi `count` ô `media_assets(source=ai, status=pending, prompt, reference_asset_id)` + enqueue
- * `content.image.generate {mediaAssetId, size}` trong CÙNG transaction; `onWrite(tx, ids)` cho bên gọi ghi dữ liệu của
- * mình trong transaction đó (ném → không ô nào, không job nào). Kiểm trước như `requestImageGeneration`. Chi phí tính
- * `image_generate`. Trả id các ô theo thứ tự.
+ * Story 10.4: ghi `count` ô `media_assets(source=ai, status=pending, prompt, reference_asset_id, extra_reference_ids)` +
+ * enqueue `content.image.generate {mediaAssetId, size}` trong CÙNG transaction; `onWrite(tx, ids)` cho bên gọi ghi dữ liệu
+ * của mình trong transaction đó (ném → không ô nào, không job nào). Kiểm trước như `requestImageGeneration`; ảnh tham khảo
+ * khoá `FOR KEY SHARE`, lỗi → 400 path `referenceIds.<i>`. Chi phí tính `image_generate`. Trả id các ô theo thứ tự.
  */
 export async function requestPromptImages(
   deps: RequestImagesDeps,
   input: PromptImagesInput,
   onWrite?: (tx: Tx, ids: string[]) => Promise<void>,
 ): Promise<string[]> {
+  const refs = [...new Set(input.referenceIds ?? [])]
+  if (refs.length > PROMPT_IMAGE_REFS_MAX) {
+    const message = `Tối đa ${PROMPT_IMAGE_REFS_MAX} ảnh tham khảo`
+    throw new AppError('VALIDATION_FAILED', 400, { message, details: [{ path: ['referenceIds'], message }] })
+  }
   await assertCanGenerate(deps)
-  const referenceId = input.referenceId ?? null
+  const referenceId = refs[0] ?? null
+  const extraReferenceIds = refs.slice(1)
   return deps.db.transaction(async (tx) => {
-    if (referenceId) await lockReference(tx, referenceId)
+    for (const [i, id] of refs.entries()) await lockReference(tx, id, ['referenceIds', i])
     const rows = await tx
       .insert(mediaAssets)
-      .values(Array.from({ length: input.count }, () => ({ source: 'ai', status: 'pending', prompt: input.prompt, referenceAssetId: referenceId })))
+      .values(
+        Array.from({ length: input.count }, () => ({ source: 'ai', status: 'pending', prompt: input.prompt, referenceAssetId: referenceId, extraReferenceIds })),
+      )
       .returning({ id: mediaAssets.id })
     for (const row of rows) await deps.jobs.send('content.image.generate', { mediaAssetId: row.id, size: input.size }, { db: bossDbFor(tx) })
     const ids = rows.map((r) => r.id)
@@ -221,24 +241,31 @@ export async function generateImageAsset(
   opts: { finalAttempt: boolean; signal?: AbortSignal | undefined; autoApprove?: boolean; size?: ImageSize | undefined },
 ): Promise<ImageGenerateOutcome> {
   const [row] = await deps.db
-    .select({ status: mediaAssets.status, prompt: mediaAssets.prompt, referenceAssetId: mediaAssets.referenceAssetId })
+    .select({ status: mediaAssets.status, prompt: mediaAssets.prompt, referenceAssetId: mediaAssets.referenceAssetId, extraReferenceIds: mediaAssets.extraReferenceIds })
     .from(mediaAssets)
     .where(eq(mediaAssets.id, id))
   if (!row || row.status !== 'pending') return 'skipped'
   if (!row.prompt) return markFailed(deps, id, 'IMAGE_FAILED', 'PROMPT_MISSING')
 
-  // Story 6.6: ảnh tham khảo — tải trước khi gọi OpenAI (lỗi kho tạm → thử lại, chưa tốn tiền).
+  // Story 6.6: ảnh tham khảo — tải trước khi gọi OpenAI (lỗi kho tạm → thử lại, chưa tốn tiền). Story 10.5: ảnh chính rồi
+  // các ảnh phụ, đúng thứ tự; một ảnh không còn → `failed`.
+  const refIds = row.referenceAssetId ? [row.referenceAssetId, ...row.extraReferenceIds] : []
   let references: AiInputImage[] | undefined
-  if (row.referenceAssetId) {
-    const [ref] = await deps.db.select({ status: mediaAssets.status, url: mediaAssets.url }).from(mediaAssets).where(eq(mediaAssets.id, row.referenceAssetId))
-    if (!ref || ref.status !== 'ready' || !ref.url) return markFailed(deps, id, 'IMAGE_FAILED', 'REFERENCE_MISSING')
-    const loaded = await loadInputImage(deps.media, ref.url, opts.signal)
-    if (opts.signal?.aborted) throw opts.signal.reason
-    if (!loaded.ok) {
-      if (isRetryableInputImageFailure(loaded.kind) && !opts.finalAttempt) throw new ImageGenerateRetryableError('UPLOAD_FAILED')
-      return markFailed(deps, id, 'IMAGE_FAILED', `REFERENCE_${loaded.kind}`)
+  if (refIds.length) {
+    const refRows = await deps.db.select({ id: mediaAssets.id, status: mediaAssets.status, url: mediaAssets.url }).from(mediaAssets).where(inArray(mediaAssets.id, refIds))
+    const byId = new Map(refRows.map((r) => [r.id, r]))
+    references = []
+    for (const refId of refIds) {
+      const ref = byId.get(refId)
+      if (!ref || ref.status !== 'ready' || !ref.url) return markFailed(deps, id, 'IMAGE_FAILED', 'REFERENCE_MISSING')
+      const loaded = await loadInputImage(deps.media, ref.url, opts.signal)
+      if (opts.signal?.aborted) throw opts.signal.reason
+      if (!loaded.ok) {
+        if (isRetryableInputImageFailure(loaded.kind) && !opts.finalAttempt) throw new ImageGenerateRetryableError('UPLOAD_FAILED')
+        return markFailed(deps, id, 'IMAGE_FAILED', `REFERENCE_${loaded.kind}`)
+      }
+      references.push(loaded.image)
     }
-    references = [loaded.image]
   }
 
   // Story 10.4: payload có `size` (ảnh nhân vật) → dùng đúng cỡ đó; không có → theo Cài đặt như ảnh bài.

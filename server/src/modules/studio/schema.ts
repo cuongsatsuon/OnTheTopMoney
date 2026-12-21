@@ -14,6 +14,8 @@
 //   trong jsonb, KHÔNG FK (như `reference_asset_ids`): ảnh có thể bị xoá theo yêu cầu riêng tư — DTO đọc ảnh mất thành
 //   `failed`; cron `content.media_gc` giữ ảnh qua `studioKeptImageIds`. `video_projects` thêm `character_links` (vai →
 //   nhân vật) và `characters_based_on` (dấu cốt truyện lúc gắn vai); `approvals` dùng thêm khoá `characters`.
+// - Story 10.5: `video_projects.storyboard` — khung đầu từng cảnh `{frames: [{assetId, candidates, basedOn}]}` (id ô
+//   `media_assets`, không FK; cron dọn giữ qua `studioKeptImageIds`); `approvals` dùng thêm khoá `storyboard`.
 import { VIDEO_ASPECTS, VIDEO_DURATIONS, VIDEO_JOB_STATUSES } from '@ottm/shared'
 import { sql } from 'drizzle-orm'
 import { boolean, check, index, integer, jsonb, pgTable, text, timestamp, uuid } from 'drizzle-orm/pg-core'
@@ -35,6 +37,16 @@ export interface StoredApprovals {
   script?: string
   /** Story 10.4. */
   characters?: string
+  /** Story 10.5. */
+  storyboard?: string
+}
+
+/** Story 10.5: một khung đã lưu (đọc lại luôn qua kiểm — `frames.ts`). `basedOn` = dấu khung lúc tạo / sửa / chọn / Giữ nguyên. */
+export interface StoredFrame {
+  assetId: string | null
+  /** Phương án, mới nhất trước (≤ `VIDEO_FRAME_CANDIDATES`). */
+  candidates: string[]
+  basedOn: string | null
 }
 
 export const videoProjects = pgTable(
@@ -60,6 +72,8 @@ export const videoProjects = pgTable(
     characterLinks: jsonb('character_links').$type<unknown>().notNull().default(sql`'{}'::jsonb`),
     /** Story 10.4: dấu cốt truyện lúc gắn vai / Giữ nguyên / duyệt lần đầu (lệch = "Bước trước đã đổi"). */
     charactersBasedOn: text('characters_based_on'),
+    /** Story 10.5: `{frames: StoredFrame[]}` theo vị trí cảnh — `unknown` vì đọc lại phải qua kiểm (dòng hỏng → rỗng). */
+    storyboard: jsonb('storyboard').$type<unknown>().notNull().default(sql`'{"frames":[]}'::jsonb`),
     approvals: jsonb('approvals').$type<StoredApprovals>().notNull().default(sql`'{}'::jsonb`),
     /** Lịch sử cốt truyện / kịch bản (`VideoStoryVersion[]` / `VideoScriptVersion[]`, mới nhất trước, ≤ 10). */
     storyVersions: jsonb('story_versions').$type<unknown[]>().notNull().default(sql`'[]'::jsonb`),

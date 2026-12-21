@@ -12,6 +12,10 @@
 //   từng nhân vật → sửa nhân vật ở thư viện tự làm dự án hết duyệt. Ảnh gửi Muse = `pickMuseImages` (bộ sản phẩm của brief
 //   + chân dung các vai + ảnh brief); dấu prompt = `{kịch bản, nhân vật, id ảnh Muse}`. Prompt lấy mô tả / giọng của nhân
 //   vật đã gắn (không chép ngược vào `cast` — tránh kịch bản "đã đổi" dây chuyền).
+// - Story 10.5: bước 4 "Storyboard" (tuỳ chọn) — mỗi cảnh một khung (`storyboard.frames`, theo vị trí cảnh; tạo / sửa /
+//   chọn ở `storyboard.ts`). Khung "cũ" khi dấu khung (`frames.ts`) lệch dấu lúc tạo; dấu bước = `{kịch bản, nhân vật, id
+//   khung theo cảnh}`. Mỗi lần ghi kịch bản → cắt / nối `frames` cho khớp số cảnh. Storyboard đã duyệt → khung cảnh 1 là
+//   ảnh số 1 gửi Muse (`pickMuseImages({openingFrame})`) — nằm trong dấu prompt nên duyệt / bỏ duyệt làm prompt "đã đổi".
 // jsonb luôn đọc lại qua schema: dòng hỏng → brief nháp mặc định, cốt truyện / kịch bản null, phiên bản hỏng bị bỏ (không
 // 500). Không log nội dung brief / cốt truyện / kịch bản / góp ý / prompt.
 import { randomUUID } from 'node:crypto'
@@ -35,11 +39,14 @@ import {
   VideoStoryDraft,
   VideoStoryVersion,
   normalizeScript,
+  pickFrameRefs,
   pickMuseImages,
   scriptIssues,
   stepFingerprint,
   withSpeakersOnScreen,
+  type FrameRefInput,
   type MuseImagePick,
+  type StudioImage,
   type ApproveVideoProjectRequest,
   type BrandProfileDto,
   type CreateVideoProjectRequest,
@@ -73,8 +80,9 @@ import {
   type VideoBrand,
 } from '../ai/index.ts'
 import { commonBrandProfile, uploadedImagesById } from '../content/index.ts'
-import { charactersByIds, idsByKey, productSetInfo, type LinkedCharacter } from './library.ts'
-import { videoJobs, videoProjects, type StoredApprovals, type VideoProjectRow } from './schema.ts'
+import { fitFrames, frameFingerprint, frameImageIds, framesOf } from './frames.ts'
+import { charactersByIds, idsByKey, productSetInfo, studioImagesById, type LinkedCharacter } from './library.ts'
+import { videoJobs, videoProjects, type StoredApprovals, type StoredFrame, type VideoProjectRow } from './schema.ts'
 import { createVideoJob, type StudioDeps, type StudioPromptDeps } from './service.ts'
 
 /* ---------- Đọc dòng + dấu bước ---------- */
@@ -104,6 +112,8 @@ interface Fingerprints {
   script: string
   /** Story 10.4: `{story, links, chars: [{key, id, revision}]}`. */
   characters: string
+  /** Story 10.5: `{script, characters, frames: id khung theo cảnh}`. */
+  storyboard: string
   /** Story 10.4: `{script, characters, images}` — gốc của prompt. */
   prompt: string
 }
@@ -129,11 +139,15 @@ function fingerprintsOf(brief: BriefDraft, story: StoryDraft | null, script: Scr
   }
 }
 
-/** Dữ liệu ngoài dòng dự án (Story 10.4): nhân vật đã gắn, bộ sản phẩm của brief, ảnh còn dùng được (id → url). */
+/**
+ * Dữ liệu ngoài dòng dự án (Story 10.4): nhân vật đã gắn, bộ sản phẩm của brief, ảnh còn dùng được (id → url). Story 10.5:
+ * trạng thái các ô khung storyboard (đang chọn + phương án).
+ */
 interface ProjectContext {
   characters: ReadonlyMap<string, LinkedCharacter>
   productSet: { id: string; name: string; images: Partial<Record<'front' | 'side' | 'label', string>> } | null
   images: ReadonlyMap<string, { url: string }>
+  frameImages: ReadonlyMap<string, StudioImage>
 }
 
 /** Vai → nhân vật: chỉ khoá vai hợp lệ + id uuid (dòng hỏng → bỏ phần hỏng). */
@@ -152,18 +166,27 @@ function charactersFingerprint(storyFp: string, links: VideoCharacterLinks, char
   return stepFingerprint({ story: storyFp, links, chars })
 }
 
-/** Ảnh gửi Muse của dự án (Story 10.4). */
-function museImagesOf(brief: BriefDraft, story: StoryDraft | null, links: VideoCharacterLinks, ctx: ProjectContext): MuseImagePick[] {
+/** Đầu vào chọn ảnh (Story 10.4 / 10.5): bộ sản phẩm, dàn vai, chân dung các vai đã gắn, ảnh còn dùng được. */
+function imageInputOf(brief: BriefDraft, story: StoryDraft | null, links: VideoCharacterLinks, ctx: ProjectContext): FrameRefInput {
   const cast = story?.cast ?? []
   const portraits: Partial<Record<VideoCastKey, string | null>> = {}
   for (const c of cast) {
     const id = links[c.key]
     if (id) portraits[c.key] = ctx.characters.get(id)?.front ?? null
   }
-  return pickMuseImages({ brief, productSet: ctx.productSet, cast, portraits, isReady: (assetId) => ctx.images.has(assetId) })
+  return { brief, productSet: ctx.productSet, cast, portraits, isReady: (assetId) => ctx.images.has(assetId) }
 }
 
-interface ProjectState {
+/** Một khung của storyboard (Story 10.5): khung đã lưu + ảnh tham khảo sẽ dùng + dấu khung hiện tại + "cũ" + ô đang chọn. */
+export interface FrameState {
+  stored: StoredFrame
+  refs: MuseImagePick[]
+  fp: string
+  stale: boolean
+  image: StudioImage | null
+}
+
+export interface ProjectState {
   row: VideoProjectRow
   brief: BriefDraft
   story: StoryDraft | null
@@ -173,6 +196,10 @@ interface ProjectState {
   scriptVersions: ScriptVersion[]
   approvals: StoredApprovals
   ctx: ProjectContext
+  /** Story 10.5: đầu vào `pickFrameRefs` / `pickMuseImages`. */
+  imageInput: FrameRefInput
+  /** Story 10.5: một khung cho mỗi cảnh của kịch bản (chưa có kịch bản → rỗng). */
+  frames: FrameState[]
   museImages: MuseImagePick[]
   fp: Fingerprints
   approved: VideoProjectDto['approved']
@@ -183,23 +210,28 @@ function approvalsOf(value: unknown): StoredApprovals {
   const out: StoredApprovals = {}
   if (!value || typeof value !== 'object') return out
   const v = value as Record<string, unknown>
-  for (const k of ['brief', 'story', 'script', 'characters'] as const) if (typeof v[k] === 'string') out[k] = v[k]
+  for (const k of ['brief', 'story', 'script', 'characters', 'storyboard'] as const) if (typeof v[k] === 'string') out[k] = v[k]
   return out
 }
 
-/** Nhân vật đã gắn, bộ sản phẩm, ảnh còn dùng được của một dự án. */
-async function contextOf(db: DbExecutor, brief: BriefDraft, links: VideoCharacterLinks): Promise<ProjectContext> {
+/** Nhân vật đã gắn, bộ sản phẩm, ảnh còn dùng được, ô khung storyboard của một dự án. */
+async function contextOf(db: DbExecutor, brief: BriefDraft, links: VideoCharacterLinks, frames: readonly StoredFrame[]): Promise<ProjectContext> {
   const characters = await charactersByIds(db, Object.values(links))
   const productSet = await productSetInfo(db, brief.productSetId)
+  const frameIds = frameImageIds(frames)
   const ids = [
     ...brief.references.map((r) => r.assetId),
     ...Object.values(productSet?.images ?? {}),
     ...[...characters.values()].flatMap((c) => (c.front ? [c.front] : [])),
+    ...frames.flatMap((f) => (f.assetId ? [f.assetId] : [])),
   ]
-  return { characters, productSet, images: await uploadedImagesById(db, ids) }
+  return { characters, productSet, images: await uploadedImagesById(db, ids), frameImages: await studioImagesById(db, frameIds, new Date()) }
 }
 
-/** Dòng + ngữ cảnh → trạng thái (dấu, đã duyệt, "đã đổi", ảnh Muse). */
+/** Khung lưu của dòng, khớp số cảnh của kịch bản. */
+const storedFramesOf = (row: Pick<VideoProjectRow, 'storyboard'>, script: ScriptDraft | null) => fitFrames(framesOf(row.storyboard), script?.scenes.length ?? 0)
+
+/** Dòng + ngữ cảnh → trạng thái (dấu, đã duyệt, "đã đổi", khung storyboard, ảnh Muse). */
 function stateOf(row: VideoProjectRow, ctx: ProjectContext): ProjectState {
   const brief = parseStored(VideoBriefDraft, row.brief) ?? VIDEO_BRIEF_DRAFT_DEFAULT
   const story = parseStored(VideoStoryDraft, row.story)
@@ -207,11 +239,26 @@ function stateOf(row: VideoProjectRow, ctx: ProjectContext): ProjectState {
   const links = linksOf(row.characterLinks)
   const approvals = approvalsOf(row.approvals)
   const base = fingerprintsOf(brief, story, script)
-  const museImages = museImagesOf(brief, story, links, ctx)
   const characters = charactersFingerprint(base.story, links, ctx.characters)
+  const imageInput = imageInputOf(brief, story, links, ctx)
+  const stored = storedFramesOf(row, script)
+  const frames: FrameState[] = (script?.scenes ?? []).map((scene, i) => {
+    const frame = stored[i]!
+    const refs = pickFrameRefs(scene, imageInput)
+    const fp = frameFingerprint(scene, brief.aspect, refs.map((r) => r.assetId))
+    const image = frame.assetId ? (ctx.frameImages.get(frame.assetId) ?? null) : null
+    return { stored: frame, refs, fp, stale: frame.assetId !== null && frame.basedOn !== fp, image }
+  })
+  const storyboard = stepFingerprint({ script: base.script, characters, frames: frames.map((f) => f.stored.assetId) })
+  const anyFrameStale = frames.some((f) => f.stale)
+  const storyboardApproved = script !== null && approvals.storyboard === storyboard && !anyFrameStale
+  // Storyboard đã duyệt → khung cảnh 1 là ảnh số 1 gửi Muse (khi còn `ready`).
+  const openingFrame = storyboardApproved ? (frames[0]?.stored.assetId ?? null) : null
+  const museImages = pickMuseImages({ ...imageInput, openingFrame })
   const fp: Fingerprints = {
     ...base,
     characters,
+    storyboard,
     prompt: stepFingerprint({ script: base.script, characters, images: museImages.map((m) => m.assetId) }),
   }
   return {
@@ -224,6 +271,8 @@ function stateOf(row: VideoProjectRow, ctx: ProjectContext): ProjectState {
     scriptVersions: parseVersions(VideoScriptVersion, row.scriptVersions),
     approvals,
     ctx,
+    imageInput,
+    frames,
     museImages,
     fp,
     approved: {
@@ -231,25 +280,30 @@ function stateOf(row: VideoProjectRow, ctx: ProjectContext): ProjectState {
       story: story !== null && approvals.story === fp.story,
       script: script !== null && approvals.script === fp.script,
       characters: story !== null && approvals.characters === fp.characters,
+      storyboard: storyboardApproved,
     },
     stale: {
       story: story !== null && row.storyBasedOn !== fp.brief,
       script: script !== null && row.scriptBasedOn !== fp.story,
       characters: row.charactersBasedOn !== null && row.charactersBasedOn !== fp.story,
+      storyboard: anyFrameStale,
       prompt: row.prompt !== null && row.promptBasedOn !== fp.prompt,
     },
   }
 }
 
-async function stateOfRow(db: DbExecutor, row: VideoProjectRow): Promise<ProjectState> {
+/** Dòng → trạng thái đầy đủ (đọc nhân vật, bộ sản phẩm, ảnh). `storyboard.ts` dùng. */
+export async function stateOfRow(db: DbExecutor, row: VideoProjectRow): Promise<ProjectState> {
   const brief = parseStored(VideoBriefDraft, row.brief) ?? VIDEO_BRIEF_DRAFT_DEFAULT
-  return stateOf(row, await contextOf(db, brief, linksOf(row.characterLinks)))
+  const script = parseStored(VideoScriptDraft, row.script)
+  return stateOf(row, await contextOf(db, brief, linksOf(row.characterLinks), storedFramesOf(row, script)))
 }
 
 const titleOf = (brief: BriefDraft, story: StoryDraft | null) => story?.title.trim() || brief.productName.trim() || VIDEO_PROJECT_UNTITLED
 
 function toDto(state: ProjectState): VideoProjectDto {
   const { row, ctx } = state
+  const museImageDto = (m: MuseImagePick) => ({ assetId: m.assetId, url: ctx.images.get(m.assetId)?.url ?? null, label: m.label })
   return {
     id: row.id,
     title: titleOf(state.brief, state.story),
@@ -260,7 +314,16 @@ function toDto(state: ProjectState): VideoProjectDto {
     promptManual: row.promptManual,
     references: state.brief.references.map((r) => ({ assetId: r.assetId, url: ctx.images.get(r.assetId)?.url ?? null })),
     characterLinks: state.links,
-    museImages: state.museImages.map((m) => ({ assetId: m.assetId, url: ctx.images.get(m.assetId)?.url ?? null, label: m.label })),
+    museImages: state.museImages.map(museImageDto),
+    storyboard: {
+      frames: state.frames.map((f, index) => ({
+        index,
+        image: f.image,
+        candidates: f.stored.candidates.map((id) => ctx.frameImages.get(id)).filter((i): i is StudioImage => i !== undefined),
+        stale: f.stale,
+        refs: f.refs.map(museImageDto),
+      })),
+    },
     revision: row.revision,
     approved: state.approved,
     stale: state.stale,
@@ -271,16 +334,17 @@ function toDto(state: ProjectState): VideoProjectDto {
   }
 }
 
-async function dtoOf(db: DbExecutor, row: VideoProjectRow): Promise<VideoProjectDto> {
+export async function dtoOf(db: DbExecutor, row: VideoProjectRow): Promise<VideoProjectDto> {
   return toDto(await stateOfRow(db, row))
 }
 
 /* ---------- Lỗi ---------- */
 
 const notFound = () => new AppError('NOT_FOUND', 404, { message: 'Dự án không còn' })
-const conflict = () => new AppError('VERSION_CONFLICT', 409, { message: 'Dự án vừa đổi ở nơi khác — tải lại' })
-const invalid = (path: (string | number)[], message: string) => new AppError('VALIDATION_FAILED', 400, { message, details: [{ path, message }] })
-const invalidMany = (details: { path: (string | number)[]; message: string }[]) =>
+export const projectConflict = () => new AppError('VERSION_CONFLICT', 409, { message: 'Dự án vừa đổi ở nơi khác — tải lại' })
+const conflict = projectConflict
+export const invalid = (path: (string | number)[], message: string) => new AppError('VALIDATION_FAILED', 400, { message, details: [{ path, message }] })
+export const invalidMany = (details: { path: (string | number)[]; message: string }[]) =>
   new AppError('VALIDATION_FAILED', 400, { message: details[0]?.message ?? 'Dữ liệu chưa hợp lệ', details })
 /** Lỗi schema chặt của một bước → 400 có path dưới tên bước. */
 const stepInvalid = (step: string, err: ZodError) =>
@@ -294,22 +358,22 @@ export interface ProjectDeps {
   now?: (() => Date) | undefined
 }
 
-async function loadRow(db: DbExecutor, id: string): Promise<VideoProjectRow> {
+export async function loadRow(db: DbExecutor, id: string): Promise<VideoProjectRow> {
   const [row] = await db.select().from(videoProjects).where(eq(videoProjects.id, id))
   if (!row) throw notFound()
   return row
 }
 
-async function loadState(db: DbExecutor, id: string, revision: number): Promise<ProjectState> {
+export async function loadState(db: DbExecutor, id: string, revision: number): Promise<ProjectState> {
   const row = await loadRow(db, id)
   if (row.revision !== revision) throw conflict()
   return stateOfRow(db, row)
 }
 
-type ProjectValues = Partial<Omit<typeof videoProjects.$inferInsert, 'id' | 'revision' | 'createdAt' | 'updatedAt'>>
+export type ProjectValues = Partial<Omit<typeof videoProjects.$inferInsert, 'id' | 'revision' | 'createdAt' | 'updatedAt'>>
 
 /** `UPDATE … WHERE revision = $r` (+1); có bản lưu khác xen giữa → 409. */
-async function writeRow(deps: ProjectDeps, row: VideoProjectRow, values: ProjectValues): Promise<VideoProjectDto> {
+export async function writeRow(deps: ProjectDeps, row: VideoProjectRow, values: ProjectValues): Promise<VideoProjectDto> {
   const [updated] = await deps.db
     .update(videoProjects)
     .set({ ...values, revision: row.revision + 1, updatedAt: deps.now?.() ?? new Date() })
@@ -346,8 +410,9 @@ const withoutApproval = (approvals: StoredApprovals, step: keyof StoredApprovals
 /* ---------- Danh sách / tạo / xem / xoá ---------- */
 
 /** Bước xa nhất đã tới. */
-function furthestStep(row: Pick<VideoProjectRow, 'story' | 'script' | 'prompt'> & { characters?: boolean }): VideoProjectStep {
+function furthestStep(row: Pick<VideoProjectRow, 'story' | 'script' | 'prompt'> & { characters?: boolean; storyboard?: boolean }): VideoProjectStep {
   if (row.prompt !== null) return 'video'
+  if (row.storyboard) return 'storyboard'
   if (row.characters) return 'characters'
   if (row.script !== null) return 'script'
   if (row.story !== null) return 'story'
@@ -376,7 +441,13 @@ export async function listVideoProjects(db: DbExecutor): Promise<VideoProjectSum
       id: r.id,
       title: titleOf(brief, story),
       productName: brief.productName.trim(),
-      step: furthestStep({ story, script: parseStored(VideoScriptDraft, r.script), prompt: r.prompt, characters: approvalsOf(r.approvals).characters !== undefined }),
+      step: furthestStep({
+        story,
+        script: parseStored(VideoScriptDraft, r.script),
+        prompt: r.prompt,
+        characters: approvalsOf(r.approvals).characters !== undefined,
+        storyboard: approvalsOf(r.approvals).storyboard !== undefined,
+      }),
       updatedAt: r.updatedAt.toISOString(),
     }
   })
@@ -480,6 +551,7 @@ export async function patchVideoProject(
   if (input.script) {
     values.script = script
     if (state.script === null) values.scriptBasedOn = fp.story
+    values.storyboard = storyboardFor(state, script)
   }
   if (input.prompt !== undefined) {
     values.prompt = input.prompt
@@ -487,11 +559,17 @@ export async function patchVideoProject(
     // Prompt tự viết khi chưa có: gốc là dấu prompt hiện tại (theo brief / cốt truyện / kịch bản / nhân vật sau lượt lưu này).
     if (state.row.prompt === null) {
       const links = (values.characterLinks as VideoCharacterLinks | undefined) ?? state.links
-      const ctx = await contextOf(deps.db, brief, links)
-      values.promptBasedOn = stateOf({ ...state.row, ...values, brief, story, script, characterLinks: links }, ctx).fp.prompt
+      const next = { ...state.row, ...values, brief, story, script, characterLinks: links }
+      const ctx = await contextOf(deps.db, brief, links, storedFramesOf(next, script))
+      values.promptBasedOn = stateOf(next, ctx).fp.prompt
     }
   }
   return writeRow(deps, state.row, values)
+}
+
+/** Story 10.5: khung storyboard khớp số cảnh của kịch bản sắp ghi (khung đi theo vị trí; phần bị cắt rời khỏi dự án). */
+function storyboardFor(state: ProjectState, script: ScriptDraft | null): { frames: StoredFrame[] } {
+  return { frames: fitFrames(framesOf(state.row.storyboard), script?.scenes.length ?? 0) }
 }
 
 /** Kịch bản nháp → bản chặt để duyệt: chuẩn hoá mốc giây, thiếu phương án mở đầu thì lấy cảnh 1, người nói vào `onScreen`. */
@@ -535,6 +613,34 @@ function approveCharacters(state: ProjectState): ProjectValues {
   }
 }
 
+/** Story 10.5: kịch bản + nhân vật đã duyệt và không "đã đổi" — điều kiện tạo / sửa / duyệt storyboard. */
+export function assertStoryboardReady(state: ProjectState): void {
+  const ready = state.approved.script && !state.stale.script && state.approved.characters && !state.stale.characters
+  if (!ready) throw invalid(['storyboard'], 'Duyệt kịch bản và nhân vật trước')
+}
+
+/**
+ * Story 10.5: duyệt storyboard. Cần kịch bản + nhân vật đã duyệt (không "đã đổi"); mỗi cảnh có khung `ready` và không cũ
+ * (thiếu → 400 path `storyboard.frames.<i>`).
+ */
+function approveStoryboard(state: ProjectState): ProjectValues {
+  assertStoryboardReady(state)
+  const problems = state.frames.flatMap((f, i) => {
+    const n = i + 1
+    const message =
+      f.image?.status === 'pending'
+        ? `Khung cảnh ${n} đang tạo — chờ xong rồi duyệt`
+        : f.image?.status !== 'ready'
+          ? `Cảnh ${n} chưa có khung`
+          : f.stale
+            ? `Khung cảnh ${n} đã cũ — tạo lại hoặc Giữ nguyên`
+            : null
+    return message ? [{ path: ['storyboard', 'frames', i], message }] : []
+  })
+  if (problems.length) throw invalidMany(problems)
+  return { approvals: { ...state.approvals, storyboard: state.fp.storyboard } }
+}
+
 /**
  * Duyệt một bước. Kiểm theo thứ tự: các bước trước đã duyệt và không "đã đổi" → bước này parse chặt → (kịch bản) chuẩn
  * hoá rồi không còn lỗi chặn. Sai → 400 `VALIDATION_FAILED` có path / câu. Đúng → lưu bản đã chuẩn hoá + dấu hiện tại.
@@ -544,6 +650,7 @@ export async function approveVideoProject(deps: ProjectDeps, id: string, input: 
   const { step } = input
   if (step !== 'brief' && !state.approved.brief) throw invalid(['brief'], 'Duyệt brief trước')
   if (step === 'characters') return writeRow(deps, state.row, approveCharacters(state))
+  if (step === 'storyboard') return writeRow(deps, state.row, approveStoryboard(state))
   if (step === 'script') {
     if (!state.approved.story) throw invalid(['story'], 'Duyệt cốt truyện trước')
     if (state.stale.story) throw invalid(['story'], 'Brief đã đổi — Viết lại hoặc Giữ nguyên cốt truyện trước')
@@ -589,6 +696,10 @@ export async function keepVideoProject(deps: ProjectDeps, id: string, input: Kee
     case 'characters':
       if (!state.story) throw invalid(['story'], 'Chưa có cốt truyện')
       return writeRow(deps, state.row, { charactersBasedOn: state.fp.story })
+    case 'storyboard':
+      // Story 10.5: mọi khung đang có ảnh lấy dấu khung hiện tại → hết "Khung cũ".
+      if (!state.script) throw invalid(['script'], 'Chưa có kịch bản')
+      return writeRow(deps, state.row, { storyboard: { frames: state.frames.map((f) => (f.stored.assetId ? { ...f.stored, basedOn: f.fp } : f.stored)) } })
     default:
       if (state.row.prompt === null) throw invalid(['prompt'], 'Chưa có prompt')
       return writeRow(deps, state.row, { promptBasedOn: state.fp.prompt })
@@ -613,6 +724,7 @@ export async function restoreVideoProjectVersion(deps: ProjectDeps, id: string, 
   if (!version) throw new AppError('NOT_FOUND', 404, { message: 'Phiên bản không còn' })
   return writeRow(deps, state.row, {
     script: version.content,
+    storyboard: storyboardFor(state, version.content),
     ...(state.script === null ? { scriptBasedOn: state.fp.story } : {}),
     scriptVersions: pushVersions(state.scriptVersions, state.script, { source: 'restore', feedback: '', content: version.content }, now),
     approvals: withoutApproval(state.approvals, 'script'),
@@ -707,6 +819,7 @@ export async function writeProjectScript(deps: ProjectAiDeps, id: string, input:
   return writeRow({ db: deps.db, now: deps.now }, state.row, {
     script: content,
     scriptBasedOn: state.fp.story,
+    storyboard: storyboardFor(state, content),
     scriptVersions: pushVersions(state.scriptVersions, state.script, { source: revise ? 'revise' : 'ai', feedback: revise ? feedback : '', content }, now),
     approvals: withoutApproval(state.approvals, 'script'),
   })

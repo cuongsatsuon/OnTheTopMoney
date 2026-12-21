@@ -103,9 +103,10 @@ export {
 export { handleContentEvent, type ContentEventDeps, type ContentEventResult } from './events.ts'
 // Sinh ảnh AI (Story 6.3, AD-14): yêu cầu 4 ô + job `content.image.generate`; cron dọn ảnh không gắn bài. Story 6.6: ảnh
 // tham khảo (`referenceId`, Images API edits). Story 10.4: `requestPromptImages` — ô ảnh từ prompt dựng sẵn (ảnh nhân vật
-// Xưởng video), cỡ ảnh theo payload.
+// Xưởng video), cỡ ảnh theo payload. Story 10.5: tối đa `PROMPT_IMAGE_REFS_MAX` ảnh tham khảo một ô (storyboard).
 export {
   ImageGenerateRetryableError,
+  PROMPT_IMAGE_REFS_MAX,
   REFERENCE_VALIDATION,
   failStuckSlotImages,
   generateImageAsset,

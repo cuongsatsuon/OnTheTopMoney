@@ -1,7 +1,8 @@
 // Story 10.1 / 10.2 / 10.3 phía web: phần thuần của Xưởng video — polling thư viện, URL tải về, nhãn, lỗi prompt, body
 // gửi server (tự viết prompt / tạo lại), tên dự án của video, xoá nháp `sessionStorage` 10.2, trạng thái thẻ Muse; màn dự án
 // (studio-project.ts): dấu từng bước + mở bước, body lưu tự động, câu lỗi, ảnh brief, cốt truyện / dàn vai (xoá vai đổi
-// khoá trong kịch bản), bảng cảnh (mở đầu, người nói, trong cảnh, thêm / xoá cảnh, âm tiết từng cảnh), ô giây.
+// khoá trong kịch bản), bảng cảnh (mở đầu, người nói, trong cảnh, thêm / xoá cảnh, âm tiết từng cảnh), ô giây. Story 10.5:
+// storyboard (hỏi lại khi còn khung đang tạo, cảnh còn thiếu khung, dòng "Dùng: …", câu khung mở đầu ở bước Video).
 import {
   CreateVideoJobRequest,
   PatchVideoProjectRequest,
@@ -11,6 +12,8 @@ import {
   VIDEO_REFERENCE_MAX,
   VIDEO_SCENES_MAX,
   VIDEO_STORY_BEATS_MAX,
+  type StudioImage,
+  type VideoFrameDto,
   type VideoJobDto,
   type VideoProjectDto,
   type VideoSceneDraft,
@@ -46,8 +49,14 @@ import {
   addSceneAfter,
   canOpenTab,
   castLabel,
+  FRAME_ASPECT_CLASS,
+  STORYBOARD_POLL_MS,
   editOf,
   emptyScript,
+  frameRefsText,
+  framesToGenerate,
+  museFrameNote,
+  storyboardPollInterval,
   emptyStory,
   errorLines,
   hookPick,
@@ -131,8 +140,8 @@ const JOB = {
 } as VideoJobDto
 
 const state = (patch: Partial<Pick<VideoProjectDto, 'approved' | 'stale' | 'story' | 'script' | 'prompt'>> = {}) => ({
-  approved: { brief: false, story: false, script: false, characters: false },
-  stale: { story: false, script: false, characters: false, prompt: false },
+  approved: { brief: false, story: false, script: false, characters: false, storyboard: false },
+  stale: { story: false, script: false, characters: false, storyboard: false, prompt: false },
   story: null,
   script: null,
   prompt: null,
@@ -236,11 +245,14 @@ describe('lib/studio', () => {
 
 describe('lib/studio-project: thanh bước, lưu tự động, lỗi', () => {
   it('dấu bước: chưa làm / đã duyệt / cần làm lại; mở bước sau khi các bước trước đã duyệt', () => {
-    expect(stepMarks(state())).toEqual({ brief: 'todo', script: 'todo', characters: 'todo', video: 'todo' })
-    const all = { brief: true, story: true, script: true, characters: true }
-    const fresh = { story: false, script: false, characters: false, prompt: false }
+    expect(stepMarks(state())).toEqual({ brief: 'todo', script: 'todo', characters: 'todo', storyboard: 'todo', video: 'todo' })
+    const all = { brief: true, story: true, script: true, characters: true, storyboard: false }
+    const fresh = { story: false, script: false, characters: false, storyboard: false, prompt: false }
     const ok = state({ approved: all, story: STORY, script: SCRIPT, prompt: 'Prompt đủ dài' })
-    expect(stepMarks(ok)).toEqual({ brief: 'done', script: 'done', characters: 'done', video: 'done' })
+    // Story 10.5: storyboard tuỳ chọn — chưa duyệt vẫn "chưa làm", Video vẫn mở.
+    expect(stepMarks(ok)).toEqual({ brief: 'done', script: 'done', characters: 'done', storyboard: 'todo', video: 'done' })
+    expect(stepMarks({ ...ok, approved: { ...all, storyboard: true } }).storyboard).toBe('done')
+    expect(stepMarks({ ...ok, stale: { ...fresh, storyboard: true } }).storyboard).toBe('redo')
     // Sửa brief sau khi đã có cốt truyện → brief cần làm lại; duyệt lại → cốt truyện "đã đổi".
     expect(stepMarks({ ...ok, approved: { ...all, brief: false } }).brief).toBe('redo')
     expect(stepMarks({ ...ok, stale: { ...fresh, story: true } }).script).toBe('redo')
@@ -256,6 +268,8 @@ describe('lib/studio-project: thanh bước, lưu tự động, lỗi', () => {
     expect(canOpenTab(state({ approved: { ...all, characters: false } }), 'characters')).toBe(true)
     expect(canOpenTab(state({ approved: { ...all, characters: false } }), 'video')).toBe(false)
     expect(canOpenTab(ok, 'video')).toBe(true)
+    expect(canOpenTab(state({ approved: { ...all, characters: false } }), 'storyboard')).toBe(false)
+    expect(canOpenTab(ok, 'storyboard')).toBe(true)
     expect([
       initialTab(state()),
       initialTab(state({ approved: { ...all, story: false, script: false, characters: false } })),
@@ -393,5 +407,43 @@ describe('lib/studio-project: brief, cốt truyện, bảng cảnh', () => {
     expect(castLabel(STORY.cast, 'c2')).toBe('Minh')
     expect(castLabel(STORY.cast, 'c3')).toBe('Vai 3')
     expect(castLabel([], 'c1')).toBe('c1')
+  })
+})
+
+describe('lib/studio-project: storyboard (Story 10.5)', () => {
+  const img = (assetId: string, status: StudioImage['status']): StudioImage => ({
+    assetId,
+    url: status === 'ready' ? IMG : null,
+    status,
+    errorCode: status === 'failed' ? 'IMAGE_FAILED' : null,
+  })
+  const frame = (index: number, image: StudioImage | null, candidates: StudioImage[] = image ? [image] : []): VideoFrameDto => ({
+    index,
+    image,
+    candidates,
+    stale: false,
+    refs: [],
+  })
+  const board = (frames: VideoFrameDto[]) => ({ storyboard: { frames } })
+
+  it('hỏi lại mỗi 3 giây khi còn khung / phương án đang tạo; cảnh còn thiếu = chưa có khung hoặc khung lỗi', () => {
+    expect(storyboardPollInterval(undefined)).toBe(false)
+    expect(storyboardPollInterval(board([]))).toBe(false)
+    expect(storyboardPollInterval(board([frame(0, img(REF, 'ready'))]))).toBe(false)
+    expect(storyboardPollInterval(board([frame(0, img(REF, 'pending'))]))).toBe(STORYBOARD_POLL_MS)
+    expect(storyboardPollInterval(board([frame(0, img(REF, 'ready'), [img(REF, 'ready'), img(REF2, 'pending')])]))).toBe(STORYBOARD_POLL_MS)
+    const frames = [frame(0, img(REF, 'ready')), frame(1, null), frame(2, img(REF2, 'failed')), frame(3, img(REF3, 'pending'))]
+    expect(framesToGenerate(board(frames))).toEqual([1, 2])
+  })
+
+  it('dòng "Dùng: …", câu khung mở đầu ở bước Video, tỉ lệ ô khung', () => {
+    expect(frameRefsText([{ label: 'Sản phẩm — mặt trước' }, { label: 'Lan — chân dung' }])).toBe('Dùng: Sản phẩm — mặt trước, Lan — chân dung')
+    expect(frameRefsText([])).toBe('Không có ảnh tham khảo — AI tự dựng cảnh')
+    const opening = { assetId: REF, url: null, label: 'Khung mở đầu (cảnh 1)' }
+    const approved = (storyboard: boolean, museImages = [opening]) => ({ approved: { ...state().approved, storyboard }, museImages })
+    expect(museFrameNote(approved(true))).toBe('Có storyboard đã duyệt → khung cảnh 1 được gửi làm khung mở đầu')
+    expect(museFrameNote(approved(true, []))).toBe('Khung cảnh 1 chưa dùng được → Muse tự dựng cảnh; tạo lại khung cảnh 1')
+    expect(museFrameNote(approved(false))).toBe('Chưa duyệt storyboard → Muse tự dựng cảnh')
+    expect(FRAME_ASPECT_CLASS).toEqual({ '9:16': 'aspect-[9/16]', '1:1': 'aspect-square', '16:9': 'aspect-video' })
   })
 })

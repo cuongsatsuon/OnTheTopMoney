@@ -280,7 +280,7 @@ export async function generateCharacterAngles(deps: LibraryImageDeps, id: string
   for (const angle of input.angles) {
     await requestPromptImages(
       deps,
-      { prompt: buildCharacterAnglePrompt(row.look, angle), referenceId: front, count: 1, size: CHARACTER_IMAGE_SIZE[angle] },
+      { prompt: buildCharacterAnglePrompt(row.look, angle), referenceIds: [front], count: 1, size: CHARACTER_IMAGE_SIZE[angle] },
       async (tx, [cell]) => {
         const [cur] = await tx
           .select({ angles: studioCharacters.angles })

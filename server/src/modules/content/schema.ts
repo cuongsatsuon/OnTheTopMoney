@@ -11,6 +11,8 @@
 // - `media_assets` chỉ chứa ảnh bài (không logo, không đính kèm của khách); ảnh gắn vào target qua `post_target_media`.
 //   Story 6.6: ô ảnh AI sinh từ ảnh tham khảo trỏ `reference_asset_id` tới ảnh đó — FK KHÔNG cascade: ảnh tham khảo không
 //   bị xoá khi còn ô nào trỏ tới (cron dọn bỏ qua, xoá theo yêu cầu gặp lỗi khoá ngoại thì giữ).
+//   Story 10.5: `extra_reference_ids` = ảnh tham khảo thứ 2–4 của ô (storyboard Xưởng video: chân dung + ảnh sản phẩm) —
+//   mảng uuid KHÔNG FK: cron dọn tự kiểm (`@>`); ảnh mất lúc job chạy → ô `failed IMAGE_FAILED`.
 // - FK tới `pages`/`posts` `on delete cascade`: trang chỉ bị xoá cứng khi xoá dữ liệu theo yêu cầu (gỡ trang là soft-delete).
 import { CANCEL_REASONS, IMAGE_ERROR_CODES, MEDIA_ASSET_SOURCES, MEDIA_ASSET_STATUSES, POST_SOURCES, POST_TARGET_STATUSES } from '@ottm/shared'
 import { sql } from 'drizzle-orm'
@@ -120,6 +122,8 @@ export const mediaAssets = pgTable(
     prompt: text('prompt'),
     /** Story 6.6: ảnh tham khảo của ô ảnh AI (Images API edits); null = sinh từ chữ / ảnh tải lên. */
     referenceAssetId: uuid('reference_asset_id').references((): AnyPgColumn => mediaAssets.id),
+    /** Story 10.5: ảnh tham khảo thêm (≤ 3, sau `reference_asset_id`, đúng thứ tự gửi Images API). Không FK. */
+    extraReferenceIds: uuid('extra_reference_ids').array().notNull().default(sql`'{}'::uuid[]`),
     /** public_id trên Cloudinary (`<folder>/public/<uuid>`) — để cron `content.media_gc` xoá file. Null khi chưa `ready`. */
     publicId: text('public_id'),
     /** URL công khai `https://res.cloudinary.com/...` — Meta và trình duyệt tải trực tiếp. */
@@ -135,6 +139,8 @@ export const mediaAssets = pgTable(
     unique('media_assets_public_id_unique').on(t.publicId),
     index('media_assets_created_at_idx').on(t.createdAt),
     index('media_assets_reference_idx').on(t.referenceAssetId),
+    // Story 10.5: cron dọn hỏi "ảnh này có là ảnh tham khảo phụ của ô nào không" (`extra_reference_ids @> array[id]`).
+    index('media_assets_extra_reference_idx').using('gin', t.extraReferenceIds),
     check('media_assets_source_check', sql`${t.source} in (${inList(MEDIA_ASSET_SOURCES)})`),
     check('media_assets_status_check', sql`${t.status} in (${inList(MEDIA_ASSET_STATUSES)})`),
     check(

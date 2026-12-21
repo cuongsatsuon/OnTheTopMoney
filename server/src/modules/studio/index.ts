@@ -1,4 +1,4 @@
-// Module `studio` (Story 10.1 / 10.3 / 10.4, AD-1, AD-25): Xưởng video — sở hữu `video_jobs`, `video_projects`,
+// Module `studio` (Story 10.1 / 10.3 / 10.4 / 10.5, AD-1, AD-25): Xưởng video — sở hữu `video_jobs`, `video_projects`,
 // `studio_characters`, `studio_product_sets` (thư viện nhân vật + bộ ảnh sản phẩm, Story 10.4). Public API chỉ export từ
 // file này.
 // Khu riêng, KHÔNG nối vào bài đăng / chiến dịch. Gọi `content` (ảnh tham khảo, hồ sơ thương hiệu chung), `profiles` (nhận
@@ -11,6 +11,7 @@ export {
   videoJobs as videoJobsTable,
   videoProjects as videoProjectsTable,
   type StoredApprovals,
+  type StoredFrame,
   type StoredStudioVideo,
   type StudioCharacterRow,
   type StudioProductSetRow,
@@ -70,6 +71,8 @@ export {
   type ProjectAiDeps,
   type ProjectDeps,
 } from './projects.ts'
+// Story 10.5: storyboard — tạo / sửa / chọn khung đầu từng cảnh (ảnh AI qua `content.requestPromptImages`).
+export { editStoryboardFrame, generateStoryboardFrames, pickStoryboardFrame, type StoryboardImageDeps } from './storyboard.ts'
 export {
   GENERATE_DEADLINE_MS,
   MUSE_WAIT_SEC,

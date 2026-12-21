@@ -7,6 +7,8 @@
 //   (studio.test.ts). Không log nội dung brief / cốt truyện / kịch bản / góp ý / prompt.
 // - Story 10.4: bước "3 Nhân vật" mở được — mỗi vai gắn một nhân vật thư viện (`characterLinks`, ghi bằng `PATCH` như
 //   một thao tác), duyệt / Giữ nguyên như các bước khác; Video chỉ mở khi nhân vật đã duyệt.
+// - Story 10.5: bước "4 Storyboard" (tuỳ chọn, mở cùng lúc với Video) — tạo / tạo lại / sửa / chọn khung đầu từng cảnh;
+//   còn ô khung đang tạo → hỏi lại dự án mỗi `STORYBOARD_POLL_MS` (bỏ bản hỏi lại có `revision` cũ hơn bản đang giữ).
 import {
   VIDEO_CAST_KEYS,
   VIDEO_CAST_MAX,
@@ -15,6 +17,9 @@ import {
   VIDEO_STORY_BEATS_MAX,
   VIDEO_SYLLABLES_PER_SEC,
   VideoProjectDto,
+  type VideoAspect,
+  type VideoMuseImage,
+  OPENING_FRAME_LABEL,
   countSyllables,
   normalizeScript,
   type VideoBriefDraft,
@@ -41,15 +46,15 @@ export const PROJECT_CONFLICT_TEXT = 'Dự án vừa đổi ở nơi khác — �
 
 /* ---------- Thanh 6 bước ---------- */
 
-/** Bước làm được (`script` = bước "2 Kịch bản", gồm cốt truyện + kịch bản; `characters` từ Story 10.4). */
-export type ProjectTab = 'brief' | 'script' | 'characters' | 'video'
+/** Bước làm được (`script` = bước "2 Kịch bản", gồm cốt truyện + kịch bản; `characters` từ Story 10.4; `storyboard` 10.5). */
+export type ProjectTab = 'brief' | 'script' | 'characters' | 'storyboard' | 'video'
 export type StepMark = 'done' | 'redo' | 'todo'
 
 export const PROJECT_BAR: readonly { n: number; label: string; tab: ProjectTab | null }[] = [
   { n: 1, label: 'Brief', tab: 'brief' },
   { n: 2, label: 'Kịch bản', tab: 'script' },
   { n: 3, label: 'Nhân vật', tab: 'characters' },
-  { n: 4, label: 'Storyboard', tab: null },
+  { n: 4, label: 'Storyboard', tab: 'storyboard' },
   { n: 5, label: 'Video', tab: 'video' },
   { n: 6, label: 'Hoàn thiện', tab: null },
 ]
@@ -75,13 +80,15 @@ export function stepMarks(p: MarkInput): Record<ProjectTab, StepMark> {
   // Nhân vật: cốt truyện đổi sau khi gắn → làm lại; đã duyệt → xong; chưa duyệt mà đã có prompt (nhân vật sửa ở thư viện /
   // bị xoá sau khi đi tiếp) → làm lại.
   const characters: StepMark = p.stale.characters ? 'redo' : p.approved.characters ? 'done' : p.prompt !== null ? 'redo' : 'todo'
+  // Storyboard (tuỳ chọn): khung cũ → làm lại; đã duyệt → xong; còn lại chưa làm.
+  const storyboard: StepMark = p.stale.storyboard ? 'redo' : p.approved.storyboard ? 'done' : 'todo'
   const video: StepMark = p.stale.prompt ? 'redo' : p.prompt !== null && p.prompt.trim() !== '' ? 'done' : 'todo'
-  return { brief, script, characters, video }
+  return { brief, script, characters, storyboard, video }
 }
 
 /**
- * Mở được bước: Brief luôn; Kịch bản khi brief đã duyệt; Nhân vật khi brief + cốt truyện + kịch bản đã duyệt; Video khi
- * thêm nhân vật đã duyệt.
+ * Mở được bước: Brief luôn; Kịch bản khi brief đã duyệt; Nhân vật khi brief + cốt truyện + kịch bản đã duyệt; Storyboard
+ * và Video khi thêm nhân vật đã duyệt (storyboard tuỳ chọn — Video không cần).
  */
 export function canOpenTab(p: Pick<VideoProjectDto, 'approved'>, tab: ProjectTab): boolean {
   if (tab === 'brief') return true
@@ -137,13 +144,54 @@ export type ProjectBusy = 'story' | 'script' | 'prompt' | 'action' | null
 const PROJECT_AI_PATHS = { story: '/story', script: '/script', prompt: '/prompt' } as const
 export type ProjectAiKind = keyof typeof PROJECT_AI_PATHS
 
-/** Một dự án (`staleTime: Infinity`: bản trên màn chỉ đổi qua lưu / thao tác / 409, không tự tải lại khi quay lại tab). */
+/* ---------- Storyboard (Story 10.5) ---------- */
+
+/** Còn ô khung đang tạo → hỏi lại dự án mỗi 3 giây. */
+export const STORYBOARD_POLL_MS = 3_000
+
+type FramesHolder = Pick<VideoProjectDto, 'storyboard'>
+
+/** `refetchInterval` của dự án: còn ô khung `pending` (đang chọn hoặc phương án) → `STORYBOARD_POLL_MS`, không thì tắt. */
+export function storyboardPollInterval(p: FramesHolder | undefined): number | false {
+  if (!p) return false
+  return p.storyboard.frames.some((f) => f.image?.status === 'pending' || f.candidates.some((c) => c.status === 'pending')) ? STORYBOARD_POLL_MS : false
+}
+
+/** Cảnh cần "Tạo khung cho N cảnh còn thiếu": chưa có khung hoặc khung lỗi (không tính khung đang tạo). */
+export const framesToGenerate = (p: FramesHolder): number[] =>
+  p.storyboard.frames.filter((f) => f.image === null || f.image.status === 'failed').map((f) => f.index)
+
+/** Dòng "Dùng: …" — ảnh tham khảo sẽ dùng khi tạo khung. */
+export const frameRefsText = (refs: readonly Pick<VideoMuseImage, 'label'>[]): string =>
+  refs.length ? `Dùng: ${refs.map((r) => r.label).join(', ')}` : 'Không có ảnh tham khảo — AI tự dựng cảnh'
+
+/** Câu trạng thái dưới dải "Ảnh gửi Muse" của bước Video. */
+export const museFrameNote = (p: Pick<VideoProjectDto, 'approved' | 'museImages'>): string => {
+  if (!p.approved.storyboard) return 'Chưa duyệt storyboard → Muse tự dựng cảnh'
+  // Đã duyệt nhưng khung cảnh 1 chưa dùng được (mất / chưa sẵn sàng) → server không đưa vào ảnh gửi Muse.
+  return p.museImages[0]?.label === OPENING_FRAME_LABEL
+    ? 'Có storyboard đã duyệt → khung cảnh 1 được gửi làm khung mở đầu'
+    : 'Khung cảnh 1 chưa dùng được → Muse tự dựng cảnh; tạo lại khung cảnh 1'
+}
+
+/** Tỉ lệ ô khung theo khung hình video (lớp Tailwind viết đủ để trình quét thấy). */
+export const FRAME_ASPECT_CLASS: Record<VideoAspect, string> = {
+  '9:16': 'aspect-[9/16]',
+  '1:1': 'aspect-square',
+  '16:9': 'aspect-video',
+}
+
+/**
+ * Một dự án (`staleTime: Infinity`: bản trên màn chỉ đổi qua lưu / thao tác / 409 — không tự tải lại khi quay lại tab).
+ * Story 10.5: còn khung đang tạo → hỏi lại mỗi `STORYBOARD_POLL_MS`.
+ */
 export function useVideoProject(id: string) {
   return useQuery({
     queryKey: studioProjectKey(id),
     queryFn: ({ signal }) => apiFetch(`/studio/projects/${id}`, { schema: VideoProjectDto, signal }),
     staleTime: Infinity,
     refetchOnWindowFocus: false,
+    refetchInterval: (q) => storyboardPollInterval(q.state.data),
   })
 }
 
@@ -177,12 +225,19 @@ export function useProjectEditor(id: string, notify: (msg: string) => void) {
   })
 
   useEffect(() => {
+    // Lượt hỏi lại (còn khung đang tạo) gửi trước một lần lưu / thao tác có thể về sau nó → giữ bản mới hơn (kẻo lần lưu kế
+    // 409 giả và màn lùi về bản cũ).
+    const held = dtoRef.current
+    if (query.data && held && query.data.id === held.id && query.data.revision < held.revision) {
+      qc.setQueryData(studioProjectKey(id), held)
+      return
+    }
     dtoRef.current = query.data
     if (query.data && editRef.current === null) {
       editRef.current = editOf(query.data)
       setEdit(editRef.current)
     }
-  }, [query.data])
+  }, [id, qc, query.data])
 
   const setProject = useCallback(
     (dto: VideoProjectDto, replaceEdit: boolean) => {
@@ -326,8 +381,15 @@ export function useProjectEditor(id: string, notify: (msg: string) => void) {
     change,
     update,
     save,
-    approve: (step: 'brief' | 'story' | 'script' | 'characters') => run('action', (revision, signal) => post('/approve', { revision, step }, signal)),
-    keep: (step: 'story' | 'script' | 'characters' | 'prompt') => run('action', (revision, signal) => post('/keep', { revision, step }, signal)),
+    approve: (step: 'brief' | 'story' | 'script' | 'characters' | 'storyboard') => run('action', (revision, signal) => post('/approve', { revision, step }, signal)),
+    keep: (step: 'story' | 'script' | 'characters' | 'storyboard' | 'prompt') => run('action', (revision, signal) => post('/keep', { revision, step }, signal)),
+    /** Story 10.5: "Tạo khung" / "Tạo lại" / "Tạo khung cho N cảnh còn thiếu" (index cảnh 0-based). */
+    frames: (scenes: number[]) => run('action', (revision, signal) => post('/storyboard/frames', { revision, scenes }, signal)),
+    /** Story 10.5: "Sửa khung" theo một câu góp ý. */
+    editFrame: (index: number, instruction: string) =>
+      run('action', (revision, signal) => post(`/storyboard/frames/${index}/edit`, { revision, instruction: instruction.trim() }, signal)),
+    /** Story 10.5: chọn một phương án làm khung. */
+    pickFrame: (index: number, assetId: string) => run('action', (revision, signal) => post(`/storyboard/frames/${index}/pick`, { revision, assetId }, signal)),
     /** Story 10.4: gắn / bỏ nhân vật cho vai (thay cả bảng `characterLinks`). */
     link: (links: VideoCharacterLinks) =>
       run('action', (revision, signal) =>

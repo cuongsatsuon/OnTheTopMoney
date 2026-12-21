@@ -8,21 +8,28 @@
 // - Thư viện (Story 10.4): `GET|POST /studio/characters` · `GET|PATCH|DELETE /studio/characters/:id` ·
 //   `POST /studio/characters/:id/{portraits|angles}` (AI tạo ảnh — cần `jobs` + `cipher` như `/media-assets/generate`) ·
 //   `GET|POST /studio/product-sets` · `GET|PATCH|DELETE /studio/product-sets/:id`.
+// - Storyboard (Story 10.5): `POST /studio/projects/:id/storyboard/frames {revision, scenes}` ·
+//   `POST /studio/projects/:id/storyboard/frames/:index/edit {revision, instruction}` (AI tạo ảnh — cần `jobs` + `cipher`) ·
+//   `POST /studio/projects/:id/storyboard/frames/:index/pick {revision, assetId}` → `VideoProjectDto`.
 // - `GET /api/v1/studio/jobs` → `{jobs}` · `POST /api/v1/studio/jobs` (tự viết prompt / Tạo lại, hoặc `{projectId}`) → 202
 //   `VideoJobDto` (cần `jobs`) · `DELETE /api/v1/studio/jobs/:id` → 204.
-// Không log email / OTP / brief / cốt truyện / kịch bản / góp ý / prompt / mô tả nhân vật (body không vào log request).
+// Không log email / OTP / brief / cốt truyện / kịch bản / góp ý / prompt / mô tả nhân vật / câu sửa khung (body không vào
+// log request).
 import {
   ApproveVideoProjectRequest,
   CreateStudioCharacterRequest,
   CreateStudioProductSetRequest,
   CreateVideoProjectRequest,
+  EditFrameRequest,
   GenerateAnglesRequest,
+  GenerateFramesRequest,
   KeepVideoProjectRequest,
   MuseConfirmRequest,
   MuseLoginRequest,
   PatchStudioCharacterRequest,
   PatchStudioProductSetRequest,
   PatchVideoProjectRequest,
+  PickFrameRequest,
   RestoreVersionRequest,
   RevisionRequest,
   StudioCharacterDto,
@@ -30,6 +37,7 @@ import {
   StudioProductSetDto,
   StudioProductSetsResponse,
   StudioStatusResponse,
+  VIDEO_SCENES_MAX,
   VideoAiRequest,
   VideoJobDto,
   VideoJobsResponse,
@@ -57,8 +65,10 @@ import {
   deleteStudioProductSet,
   deleteVideoJob,
   deleteVideoProject,
+  editStoryboardFrame,
   generateCharacterAngles,
   generateCharacterPortraits,
+  generateStoryboardFrames,
   getStudioCharacter,
   getStudioProductSet,
   getStudioStatus,
@@ -72,6 +82,7 @@ import {
   patchStudioCharacter,
   patchStudioProductSet,
   patchVideoProject,
+  pickStoryboardFrame,
   restoreVideoProjectVersion,
   startMuseLogin,
   writeProjectPrompt,
@@ -89,13 +100,18 @@ export interface StudioRouteDeps {
   jobs?: JobSender | undefined
   /** Có (cần `events`) thì mới đăng ký `POST /studio/projects/:id/{story|script|prompt}`. */
   ai?: ProjectAiDeps | undefined
-  /** Story 10.4: có thì mới đăng ký `POST /studio/characters/:id/{portraits|angles}` (enqueue `content.image.generate`). */
+  /**
+   * Story 10.4: có thì mới đăng ký `POST /studio/characters/:id/{portraits|angles}` (enqueue `content.image.generate`);
+   * Story 10.5: cả `POST /studio/projects/:id/storyboard/frames` và `…/frames/:index/edit`.
+   */
   images?: Pick<RequestImagesDeps, 'jobs' | 'cipher'> | undefined
   log?: Logger | undefined
   now?: (() => Date) | undefined
 }
 
 const IdParams = z.object({ id: z.uuid() })
+/** Story 10.5: cảnh 0-based trong đường dẫn khung storyboard. */
+const FrameParams = z.object({ id: z.uuid(), index: z.coerce.number().int().min(0).max(VIDEO_SCENES_MAX - 1) })
 
 export function registerStudio(app: FastifyInstance, deps: StudioRouteDeps): void {
   const now = () => deps.now?.() ?? new Date()
@@ -164,6 +180,28 @@ export function registerStudio(app: FastifyInstance, deps: StudioRouteDeps): voi
     aiRoute('story', writeProjectStory)
     aiRoute('script', writeProjectScript)
     aiRoute('prompt', writeProjectPrompt)
+  }
+
+  /* ---------- Storyboard (Story 10.5) ---------- */
+
+  app.post('/api/v1/studio/projects/:id/storyboard/frames/:index/pick', async (req): Promise<VideoProjectDto> => {
+    const { id, index } = FrameParams.parse(req.params)
+    const input = PickFrameRequest.parse(req.body ?? {})
+    return VideoProjectDto.parse(await pickStoryboardFrame(projectDeps, id, index, input))
+  })
+
+  if (deps.images) {
+    const imageDeps: RequestImagesDeps = { db: deps.db, cipher: deps.images.cipher, media: deps.media, jobs: deps.images.jobs, now }
+    app.post('/api/v1/studio/projects/:id/storyboard/frames', async (req): Promise<VideoProjectDto> => {
+      const { id } = IdParams.parse(req.params)
+      const input = GenerateFramesRequest.parse(req.body ?? {})
+      return VideoProjectDto.parse(await generateStoryboardFrames(imageDeps, id, input))
+    })
+    app.post('/api/v1/studio/projects/:id/storyboard/frames/:index/edit', async (req): Promise<VideoProjectDto> => {
+      const { id, index } = FrameParams.parse(req.params)
+      const input = EditFrameRequest.parse(req.body ?? {})
+      return VideoProjectDto.parse(await editStoryboardFrame(imageDeps, id, index, input))
+    })
   }
 
   app.delete('/api/v1/studio/projects/:id', async (req, reply) => {

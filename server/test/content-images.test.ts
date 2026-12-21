@@ -4,6 +4,8 @@
 // từ chối, lỗi tạm (retry / lần cuối), lỗi khác (hết hạn mức, kho lỗi — không retry), ô không còn chờ, huỷ job, đọc
 // trạng thái (thứ tự, id lạ, ô kẹt quá 15 phút), gắn ảnh chưa xong vào nháp, cron dọn ảnh, 401. Story 10.4:
 // `requestPromptImages` (ô + job có `size` cùng transaction, `onWrite` ném → không ghi gì, chặn trước) + job dùng `size`.
+// Story 10.5: nhiều ảnh tham khảo (ảnh chính + `extra_reference_ids`, tải đúng thứ tự, ảnh phụ mất → failed, > 4 → 400) +
+// cron dọn giữ ảnh tham khảo phụ.
 import { randomBytes } from 'node:crypto'
 import { ErrorResponse, GeneratedImagesResponse, IMAGE_PENDING_MS, PostDto, type EventName } from '@ottm/shared'
 import type { FastifyInstance } from 'fastify'
@@ -222,7 +224,7 @@ describe('requestPromptImages (Story 10.4)', () => {
   it('count ô pending (source=ai, prompt, tham khảo) + job `{mediaAssetId, size}` cùng transaction; onWrite ném → không ô, không job', async () => {
     const ref = (await generateOk())[0]!
     await run(ref)
-    const ids = await requestPromptImages(reqDeps(), { prompt: 'Same person as the reference image.', referenceId: ref, count: 2, size: '1024x1536' })
+    const ids = await requestPromptImages(reqDeps(), { prompt: 'Same person as the reference image.', referenceIds: [ref], count: 2, size: '1024x1536' })
     expect(ids).toHaveLength(2)
     const rows = await handle.sql<{ id: string; source: string; status: string; prompt: string; reference_asset_id: string | null }[]>`
       select id, source, status, prompt, reference_asset_id from media_assets where id in ${handle.sql(ids)}`
@@ -242,11 +244,50 @@ describe('requestPromptImages (Story 10.4)', () => {
     expect(openai.imageRequests).toHaveLength(1)
   })
 
+  it('Story 10.5: nhiều ảnh tham khảo (≤ 4) — lưu ảnh chính + ảnh phụ, job tải đúng thứ tự; ảnh phụ mất → failed; > 4 / chưa ready → 400 path referenceIds.<i>', async () => {
+    const refs = await generateOk({ prompt: IDEA })
+    expect(refs.length).toBeGreaterThanOrEqual(4)
+    for (const id of refs) await run(id)
+    const r1 = refs[0]
+    const order = [refs[2]!, refs[0]!, refs[1]!]
+    const [cell] = await requestPromptImages(reqDeps(), { prompt: 'Storyboard frame.', referenceIds: [...order, order[1]!], count: 1, size: '1024x1536' })
+    const [row] = await handle.sql<{ reference_asset_id: string; extra_reference_ids: string[] }[]>`
+      select reference_asset_id, extra_reference_ids from media_assets where id = ${cell!}`
+    expect([row!.reference_asset_id, row!.extra_reference_ids]).toEqual([order[0], order.slice(1)])
+    const urls = await handle.sql<{ id: string; url: string }[]>`select id, url from media_assets where id in ${handle.sql(order)}`
+    const fileOf = (url: string) => new URL(url).pathname.split('/').at(-1)
+    const urlOf = new Map(urls.map((u) => [u.id, fileOf(u.url)]))
+    const before = cloud.requests.length
+    expect(await run(cell!)).toBe('ready')
+    const fetched = cloud.requests.slice(before).filter((r) => r.method === 'GET').map((r) => fileOf(r.url))
+    expect(fetched).toEqual(order.map((id) => urlOf.get(id)))
+    expect(openai.editRequests.at(-1)!.images).toHaveLength(3)
+    // Ảnh phụ không còn lúc job chạy → failed, không gọi OpenAI.
+    const [gone] = await requestPromptImages(reqDeps(), { prompt: 'p', referenceIds: [r1!, refs[1]!], count: 1, size: '1024x1024' })
+    await handle.sql`update media_assets set extra_reference_ids = ${handle.sql.array([newId()])}::uuid[] where id = ${gone!}`
+    const edits = openai.editRequests.length
+    expect(await run(gone!)).toBe('failed')
+    expect(await rowOf(gone!)).toMatchObject({ status: 'failed', error_code: 'IMAGE_FAILED' })
+    expect(openai.editRequests.length).toBe(edits)
+    // Quá 4 ảnh / ảnh phụ chưa ready → 400, không ghi gì.
+    const pending = await pendingAsset()
+    const assets = (await counts()).assets
+    await expect(requestPromptImages(reqDeps(), { prompt: 'p', referenceIds: [...refs.slice(0, 4), pending], count: 1, size: '1024x1024' })).rejects.toMatchObject({
+      code: 'VALIDATION_FAILED',
+      details: [{ path: ['referenceIds'] }],
+    })
+    await expect(requestPromptImages(reqDeps(), { prompt: 'p', referenceIds: [r1!, pending], count: 1, size: '1024x1024' })).rejects.toMatchObject({
+      code: 'VALIDATION_FAILED',
+      details: [{ path: ['referenceIds', 1] }],
+    })
+    expect((await counts()).assets).toBe(assets)
+  })
+
   it('chặn trước như "Tạo ảnh AI": kho chưa cấu hình, thiếu khoá, ảnh tham khảo chưa ready → không ghi gì', async () => {
     const noMedia = { ...reqDeps(), media: createMediaStores({ CLOUDINARY_FOLDER: 'ottm-test' }) }
     await expect(requestPromptImages(noMedia, { prompt: 'p', count: 1, size: '1024x1024' })).rejects.toMatchObject({ code: 'MEDIA_NOT_CONFIGURED' })
     const pending = await pendingAsset()
-    await expect(requestPromptImages(reqDeps(), { prompt: 'p', referenceId: pending, count: 1, size: '1024x1024' })).rejects.toMatchObject({
+    await expect(requestPromptImages(reqDeps(), { prompt: 'p', referenceIds: [pending], count: 1, size: '1024x1024' })).rejects.toMatchObject({
       code: 'VALIDATION_FAILED',
     })
     await handle.sql`delete from secrets where name = 'openai_api_key'`
@@ -449,6 +490,17 @@ describe('cron content.media_gc', () => {
     expect(cloud.assets.size).toBe(filesBefore - 1)
     // Chạy lại: không còn gì để dọn.
     expect(await gcOrphanMedia({ db: handle.db, media, log })).toEqual({ deleted: 0, skipped: 0, fileErrors: 0 })
+  })
+
+  it('Story 10.5: ảnh là ảnh tham khảo phụ của ô khác → giữ', async () => {
+    const main = await upload()
+    const extra = await upload()
+    const [cell] = await handle.sql<{ id: string }[]>`
+      insert into media_assets (source, status, prompt, reference_asset_id, extra_reference_ids)
+      values ('ai', 'pending', 'p', ${main}, ${handle.sql.array([extra])}::uuid[]) returning id`
+    for (const id of [main, extra]) await backdate(id, MEDIA_GC_AFTER_MS + DAY)
+    expect(await gcOrphanMedia({ db: handle.db, media, log })).toEqual({ deleted: 0, skipped: 0, fileErrors: 0 })
+    expect(await ids()).toEqual([main, extra, cell!.id].sort())
   })
 
   it('kho lỗi khi xoá file → dòng vẫn xoá, đếm lỗi; kho chưa cấu hình → chỉ xoá dòng không có file', async () => {
