@@ -4,6 +4,10 @@
 // - Story 10.2: trình hướng dẫn 3 bước — Brief → "AI viết kịch bản" (tiếng Việt, 3 cảnh mở đầu + danh sách cảnh có mốc
 //   giây, feature `studio_script`) → "Ghép prompt" (AI dịch từng cảnh sang tiếng Anh, feature `studio_prompt`; server ghép
 //   theo khuôn cố định: mốc giây, vai trò ảnh, lời tiếng Việt nguyên văn). Chủ shop sửa được kịch bản và prompt.
+// - Story 10.3: mỗi video là một DỰ ÁN lưu trên server (`VideoProjectDto`): Brief → cốt truyện + dàn vai (`studio_story`)
+//   → kịch bản (cảnh 4–8 giây, mỗi cảnh tối đa một người nói, số viết bằng chữ — `spellNumbersVi`) → prompt → "Tạo nhanh
+//   1 lần". Mỗi bước duyệt = lưu dấu nội dung (`stepFingerprint`); bước sau ghi dấu bước trước để biết "Bước trước đã
+//   đổi". Bản nháp lỏng (`*Draft`) khi lưu tự động, bản chặt khi duyệt.
 // - Video: job `studio.generate` (không retry — Muse có thể đã trừ lượt), thư viện liệt kê theo thời gian tạo.
 import { z } from 'zod'
 import { POST_TARGETS_MAX } from './content.ts'
@@ -60,7 +64,7 @@ export const VIDEO_ACTIVE_JOBS_MAX = 3
 /** Thư viện trả tối đa bấy nhiêu video mới nhất. */
 export const VIDEO_JOBS_LIST_MAX = 50
 
-/* ---------- Brief (Story 10.2, bước 1) ---------- */
+/* ---------- Brief (Story 10.2, bước 1; Story 10.3 thêm "Mô tả sản phẩm") ---------- */
 
 /** Kiểu video — quyết định khung kịch bản. */
 export const VIDEO_FORMATS = ['ugc_review', 'showcase', 'demo', 'before_after', 'unboxing', 'lifestyle'] as const
@@ -101,59 +105,162 @@ export const VIDEO_PRODUCT_NAME_MAX = 80
 export const VIDEO_BENEFITS_MAX = 300
 export const VIDEO_OFFER_MAX = 120
 export const VIDEO_CHARACTER_MAX = 300
+/** "Mô tả sản phẩm" (Story 10.3): chất liệu, công dụng, cách dùng, giá… */
+export const VIDEO_DESCRIPTION_MAX = 1000
 
 export const VideoReference = z.object({ assetId: z.uuid(), role: VideoReferenceRole }).strict()
 export type VideoReference = z.infer<typeof VideoReference>
 
-const optionalText = (max: number, label: string) => z.string().trim().max(max, `${label} tối đa ${max} ký tự`).default('')
+/**
+ * Chuỗi bắt buộc: bản chặt (duyệt / AI) cắt khoảng trắng và đòi khác rỗng; bản nháp (lưu tự động, Story 10.3) giữ
+ * nguyên chuỗi người gõ (không cắt — lưu giữa lúc gõ không được ăn mất dấu cách), chỉ kiểm trần.
+ */
+const requiredText = (strict: boolean, max: number, label: string, empty: string) =>
+  strict ? z.string().trim().min(1, empty).max(max, `${label} tối đa ${max} ký tự`) : z.string().max(max, `${label} tối đa ${max} ký tự`)
+/** Chuỗi tuỳ chọn, trống = không có. */
+const optionalText = (strict: boolean, max: number, label: string) =>
+  (strict ? z.string().trim() : z.string()).max(max, `${label} tối đa ${max} ký tự`).default('')
+
+const briefShape = (strict: boolean) => ({
+  productName: requiredText(strict, VIDEO_PRODUCT_NAME_MAX, 'Tên sản phẩm', 'Nhập tên sản phẩm'),
+  idea: requiredText(strict, VIDEO_IDEA_MAX, 'Ý tưởng', 'Nhập thông điệp / ý tưởng'),
+  format: VideoFormat,
+  /** Story 10.3: "Mô tả sản phẩm". */
+  description: optionalText(strict, VIDEO_DESCRIPTION_MAX, 'Mô tả sản phẩm'),
+  benefits: optionalText(strict, VIDEO_BENEFITS_MAX, 'Lợi ích'),
+  offer: optionalText(strict, VIDEO_OFFER_MAX, 'Ưu đãi'),
+  /** "Gợi ý nhân vật" — trống = không người (hoặc chỉ tay cầm sản phẩm). */
+  character: optionalText(strict, VIDEO_CHARACTER_MAX, 'Gợi ý nhân vật'),
+  voice: VideoVoice,
+  music: z.boolean().default(true),
+  aspect: VideoAspect,
+  durationSec: VideoDuration,
+  references: z
+    .array(VideoReference)
+    .max(VIDEO_REFERENCE_MAX, `Tối đa ${VIDEO_REFERENCE_MAX} ảnh tham khảo`)
+    .refine((refs) => new Set(refs.map((r) => r.assetId)).size === refs.length, 'Ảnh tham khảo bị trùng')
+    .refine((refs) => refs.filter((r) => r.role === 'character').length <= 1, 'Tối đa 1 ảnh nhân vật')
+    .default([]),
+  pageIds: z.array(z.uuid()).max(POST_TARGETS_MAX).optional(),
+})
 
 /** Brief của một video. Chuỗi tuỳ chọn trống = không có. */
-export const VideoBrief = z
-  .object({
-    productName: z
-      .string()
-      .trim()
-      .min(1, 'Nhập tên sản phẩm')
-      .max(VIDEO_PRODUCT_NAME_MAX, `Tên sản phẩm tối đa ${VIDEO_PRODUCT_NAME_MAX} ký tự`),
-    idea: z.string().trim().min(1, 'Nhập thông điệp / ý tưởng').max(VIDEO_IDEA_MAX, `Ý tưởng tối đa ${VIDEO_IDEA_MAX} ký tự`),
-    format: VideoFormat,
-    benefits: optionalText(VIDEO_BENEFITS_MAX, 'Lợi ích'),
-    offer: optionalText(VIDEO_OFFER_MAX, 'Ưu đãi'),
-    /** Trống = không người (hoặc chỉ tay cầm sản phẩm). */
-    character: optionalText(VIDEO_CHARACTER_MAX, 'Mô tả nhân vật'),
-    voice: VideoVoice,
-    music: z.boolean().default(true),
-    aspect: VideoAspect,
-    durationSec: VideoDuration,
-    references: z
-      .array(VideoReference)
-      .max(VIDEO_REFERENCE_MAX, `Tối đa ${VIDEO_REFERENCE_MAX} ảnh tham khảo`)
-      .refine((refs) => new Set(refs.map((r) => r.assetId)).size === refs.length, 'Ảnh tham khảo bị trùng')
-      .refine((refs) => refs.filter((r) => r.role === 'character').length <= 1, 'Tối đa 1 ảnh nhân vật')
-      .default([]),
-    pageIds: z.array(z.uuid()).max(POST_TARGETS_MAX).optional(),
-  })
-  .strict()
+export const VideoBrief = z.object(briefShape(true)).strict()
 export type VideoBriefInput = z.input<typeof VideoBrief>
 export type VideoBrief = z.output<typeof VideoBrief>
 
-/* ---------- Kịch bản (Story 10.2, bước 2) ---------- */
+/** Brief nháp (Story 10.3): lưu tự động trong lúc sửa — chuỗi bắt buộc được rỗng. */
+export const VideoBriefDraft = z.object(briefShape(false)).strict()
+export type VideoBriefDraftInput = z.input<typeof VideoBriefDraft>
+export type VideoBriefDraft = z.output<typeof VideoBriefDraft>
+
+/** Brief nháp mặc định của dự án mới (như nháp web 10.2): khách review, giọng đọc, dọc 9:16, 15 giây, có nhạc. */
+export const VIDEO_BRIEF_DRAFT_DEFAULT: VideoBriefDraft = {
+  productName: '',
+  idea: '',
+  format: 'ugc_review',
+  description: '',
+  benefits: '',
+  offer: '',
+  character: '',
+  voice: 'voiceover',
+  music: true,
+  aspect: '9:16',
+  durationSec: 15,
+  references: [],
+}
+
+/* ---------- Cốt truyện + dàn vai (Story 10.3) ---------- */
+
+/** Khoá vai trong dàn vai — theo thứ tự `c1`, `c2`, `c3`. */
+export const VIDEO_CAST_KEYS = ['c1', 'c2', 'c3'] as const
+export const VideoCastKey = z.enum(VIDEO_CAST_KEYS)
+export type VideoCastKey = z.infer<typeof VideoCastKey>
+export const VIDEO_CAST_MAX = VIDEO_CAST_KEYS.length
+
+export const VIDEO_CAST_NAME_MAX = 40
+export const VIDEO_CAST_ROLE_MAX = 80
+export const VIDEO_CAST_LOOK_MAX = 300
+export const VIDEO_CAST_VOICE_MAX = 120
+export const VIDEO_STORY_TITLE_MAX = 80
+export const VIDEO_STORY_LOGLINE_MAX = 300
+export const VIDEO_STORY_BEAT_MAX = 200
+export const VIDEO_STORY_BEATS_MAX = 6
+
+const castMemberShape = (strict: boolean) => ({
+  key: VideoCastKey,
+  /** Tên gọi trong truyện. */
+  name: requiredText(strict, VIDEO_CAST_NAME_MAX, 'Tên vai', 'Nhập tên vai'),
+  /** Vai trong truyện: "khách hàng", "chủ shop"… */
+  role: optionalText(strict, VIDEO_CAST_ROLE_MAX, 'Vai'),
+  /** Ngoại hình, tuổi, trang phục (tiếng Việt). */
+  look: requiredText(strict, VIDEO_CAST_LOOK_MAX, 'Ngoại hình', 'Nhập ngoại hình của vai'),
+  /** Giới tính, tuổi, vùng miền, chất giọng. */
+  voice: optionalText(strict, VIDEO_CAST_VOICE_MAX, 'Giọng'),
+})
+
+const castList = <T extends z.ZodType<{ key: VideoCastKey }>>(member: T) =>
+  z
+    .array(member)
+    .max(VIDEO_CAST_MAX, `Tối đa ${VIDEO_CAST_MAX} vai`)
+    .refine((cast) => cast.every((c, i) => c.key === VIDEO_CAST_KEYS[i]), 'Vai phải đi theo thứ tự c1, c2, c3')
+
+export const VideoCastMember = z.object(castMemberShape(true)).strict()
+export type VideoCastMember = z.output<typeof VideoCastMember>
+export const VideoCastMemberDraft = z.object(castMemberShape(false)).strict()
+export type VideoCastMemberDraft = z.output<typeof VideoCastMemberDraft>
+
+/** Cốt truyện: tiêu đề, ý chính, các nhịp truyện, dàn vai 0–3 người. */
+export const VideoStory = z
+  .object({
+    title: requiredText(true, VIDEO_STORY_TITLE_MAX, 'Tiêu đề', 'Nhập tiêu đề'),
+    logline: requiredText(true, VIDEO_STORY_LOGLINE_MAX, 'Ý chính', 'Nhập ý chính'),
+    beats: z
+      .array(requiredText(true, VIDEO_STORY_BEAT_MAX, 'Nhịp truyện', 'Nhịp truyện không được trống'))
+      .min(1, 'Cần ít nhất 1 nhịp truyện')
+      .max(VIDEO_STORY_BEATS_MAX, `Tối đa ${VIDEO_STORY_BEATS_MAX} nhịp truyện`),
+    cast: castList(VideoCastMember),
+  })
+  .strict()
+export type VideoStoryInput = z.input<typeof VideoStory>
+export type VideoStory = z.output<typeof VideoStory>
+
+/** Cốt truyện nháp: chuỗi được rỗng, `beats` được rỗng. */
+export const VideoStoryDraft = z
+  .object({
+    title: requiredText(false, VIDEO_STORY_TITLE_MAX, 'Tiêu đề', ''),
+    logline: requiredText(false, VIDEO_STORY_LOGLINE_MAX, 'Ý chính', ''),
+    beats: z.array(requiredText(false, VIDEO_STORY_BEAT_MAX, 'Nhịp truyện', '')).max(VIDEO_STORY_BEATS_MAX, `Tối đa ${VIDEO_STORY_BEATS_MAX} nhịp truyện`),
+    cast: castList(VideoCastMemberDraft),
+  })
+  .strict()
+export type VideoStoryDraftInput = z.input<typeof VideoStoryDraft>
+export type VideoStoryDraft = z.output<typeof VideoStoryDraft>
+
+/* ---------- Kịch bản (Story 10.2, bước 2; Story 10.3: người nói, cảnh 4–8 giây) ---------- */
 
 export const VIDEO_SCENE_SHOT_MAX = 300
 export const VIDEO_SCENE_LINE_MAX = 200
 export const VIDEO_SCRIPT_TITLE_MAX = 80
 export const VIDEO_HOOK_OPTIONS_MAX = 3
 export const VIDEO_SCENES_MAX = 8
-/** Mỗi cảnh tối thiểu bấy nhiêu giây (ngắn hơn → gộp vào cảnh kề). */
-export const VIDEO_SCENE_MIN_SEC = 1.5
+/** Mỗi cảnh tối thiểu bấy nhiêu giây (thời lượng ngắn nhất Muse tạo). */
+export const VIDEO_SCENE_MIN_SEC = 4
+/** Trần mềm: cảnh dài hơn → khẩu hình dễ lệch (cảnh báo, không chặn). */
+export const VIDEO_SCENE_MAX_SEC = 8
+/** Tốc độ nói ước lượng (âm tiết / giây) — cùng tốc độ với `speechBudget`. */
+export const VIDEO_SYLLABLES_PER_SEC = 4.5
 
-/** Số cảnh gợi ý theo thời lượng `[ít nhất, nhiều nhất]`. */
+/** Số cảnh tối đa cho một thời lượng: mỗi cảnh ≥ `VIDEO_SCENE_MIN_SEC`, không quá `VIDEO_SCENES_MAX`. */
+export const maxScenesFor = (durationSec: number): number => Math.min(VIDEO_SCENES_MAX, Math.floor(durationSec / VIDEO_SCENE_MIN_SEC))
+
+/** Số cảnh gợi ý theo thời lượng `[ít nhất, nhiều nhất]` (cảnh 6–8 giây). */
 export const VIDEO_SCENE_COUNT_HINT: Record<VideoDuration, readonly [number, number]> = {
-  5: [1, 2],
-  10: [2, 3],
-  15: [3, 4],
-  20: [4, 5],
-  30: [5, 7],
+  5: [1, 1],
+  10: [2, 2],
+  15: [2, 2],
+  20: [3, 3],
+  30: [4, 5],
 }
 
 /** Số có tối đa 1 chữ số thập phân (sai số dấu phẩy động bỏ qua). */
@@ -164,23 +271,41 @@ const Second = z
   .max(Math.max(...VIDEO_DURATIONS))
   .refine(tenth, 'Giây làm tròn 0,1')
 
+/** Người nói của một cảnh: `''` = giọng đọc thuyết minh hoặc không lời; ngược lại là khoá một vai trong dàn vai. */
+export const VideoSpeaker = z.union([z.literal(''), VideoCastKey])
+export type VideoSpeaker = z.infer<typeof VideoSpeaker>
+
+const sceneShape = (strict: boolean) => ({
+  startSec: Second,
+  endSec: Second,
+  shot: requiredText(strict, VIDEO_SCENE_SHOT_MAX, 'Mô tả cảnh', 'Nhập mô tả cảnh'),
+  line: optionalText(strict, VIDEO_SCENE_LINE_MAX, 'Lời'),
+  /** Story 10.3: tối đa MỘT người nói mỗi cảnh. Mặc định `''` để kịch bản 10.2 vẫn đọc được. */
+  speaker: VideoSpeaker.default(''),
+  /** Story 10.3: các vai có mặt trong cảnh. */
+  onScreen: z
+    .array(VideoCastKey)
+    .max(VIDEO_CAST_MAX)
+    .refine((keys) => new Set(keys).size === keys.length, 'Vai trong cảnh bị trùng')
+    .default([]),
+})
+
 /** Một cảnh: mốc giây, mô tả cảnh (hành động, góc máy) và lời nói — tiếng Việt; `line` trống = không lời. */
 export const VideoScene = z
-  .object({
-    startSec: Second,
-    endSec: Second,
-    shot: z.string().trim().min(1, 'Nhập mô tả cảnh').max(VIDEO_SCENE_SHOT_MAX, `Mô tả cảnh tối đa ${VIDEO_SCENE_SHOT_MAX} ký tự`),
-    line: z.string().trim().max(VIDEO_SCENE_LINE_MAX, `Lời tối đa ${VIDEO_SCENE_LINE_MAX} ký tự`).default(''),
-  })
+  .object(sceneShape(true))
   .strict()
   .refine((s) => s.endSec > s.startSec, { message: 'Cảnh phải kết thúc sau khi bắt đầu', path: ['endSec'] })
 export type VideoSceneInput = z.input<typeof VideoScene>
 export type VideoScene = z.output<typeof VideoScene>
 
+/** Cảnh nháp (Story 10.3): mô tả được rỗng, mốc giây chưa cần đúng thứ tự. */
+export const VideoSceneDraft = z.object(sceneShape(false)).strict()
+export type VideoSceneDraft = z.output<typeof VideoSceneDraft>
+
 /** Kịch bản: ≤ 3 phương án cảnh mở đầu (cùng bắt đầu ở 0) + danh sách cảnh; `scenes[0]` là cảnh mở đầu đang chọn. */
 export const VideoScript = z
   .object({
-    title: z.string().trim().min(1, 'Nhập tiêu đề').max(VIDEO_SCRIPT_TITLE_MAX, `Tiêu đề tối đa ${VIDEO_SCRIPT_TITLE_MAX} ký tự`),
+    title: requiredText(true, VIDEO_SCRIPT_TITLE_MAX, 'Tiêu đề', 'Nhập tiêu đề'),
     hookOptions: z
       .array(VideoScene)
       .min(1)
@@ -192,68 +317,406 @@ export const VideoScript = z
 export type VideoScriptInput = z.input<typeof VideoScript>
 export type VideoScript = z.output<typeof VideoScript>
 
-/** Ngân sách lời (âm tiết) theo thời lượng: ~4,5 âm tiết / giây, chừa chỗ ngắt. */
-export const speechBudget = (durationSec: number): number => Math.floor(durationSec * 4.5)
+/** Kịch bản nháp (Story 10.3): tiêu đề / mô tả được rỗng, `hookOptions` / `scenes` được rỗng. */
+export const VideoScriptDraft = z
+  .object({
+    title: requiredText(false, VIDEO_SCRIPT_TITLE_MAX, 'Tiêu đề', ''),
+    hookOptions: z.array(VideoSceneDraft).max(VIDEO_HOOK_OPTIONS_MAX),
+    scenes: z.array(VideoSceneDraft).max(VIDEO_SCENES_MAX, `Tối đa ${VIDEO_SCENES_MAX} cảnh`),
+  })
+  .strict()
+export type VideoScriptDraftInput = z.input<typeof VideoScriptDraft>
+export type VideoScriptDraft = z.output<typeof VideoScriptDraft>
 
-/** Số tiếng (âm tiết) tiếng Việt: tách theo khoảng trắng, bỏ dấu câu. */
+/** Ngân sách lời (âm tiết) theo thời lượng: ~4,5 âm tiết / giây, chừa chỗ ngắt. */
+export const speechBudget = (durationSec: number): number => Math.floor(durationSec * VIDEO_SYLLABLES_PER_SEC)
+
+/** Số tiếng (âm tiết) tiếng Việt: tách theo khoảng trắng và gạch nối ("mi-li-lít" = 3 tiếng), bỏ dấu câu. */
 export function countSyllables(text: string): number {
   return text
-    .split(/\s+/u)
+    .split(/[\s-]+/u)
     .map((w) => w.replace(/[^\p{L}\p{N}]/gu, ''))
     .filter(Boolean).length
 }
 
 /** Tổng âm tiết lời của các cảnh. */
-export const scriptSyllables = (script: Pick<VideoScript, 'scenes'>): number => script.scenes.reduce((n, s) => n + countSyllables(s.line), 0)
+export const scriptSyllables = (script: { scenes: readonly { line: string }[] }): number => script.scenes.reduce((n, s) => n + countSyllables(s.line), 0)
 
 const round1 = (n: number) => Math.round(n * 10) / 10
 
-function joinCut(a: string, b: string, max: number): string {
-  const joined = [a.trim(), b.trim()].filter(Boolean).join(' ')
-  if (joined.length <= max) return joined
-  const cut = joined.slice(0, max + 1)
-  const space = cut.lastIndexOf(' ')
-  return (space > max * 0.6 ? cut.slice(0, space) : joined.slice(0, max)).trim()
+interface Timed {
+  startSec: number
+  endSec: number
 }
 
 /**
- * Chuẩn hoá mốc giây của kịch bản: các cảnh nối liền từ 0 tới `durationSec` (co giãn theo tỉ lệ độ dài từng cảnh, làm tròn
- * 0,1 giây; cảnh cuối kết thúc đúng `durationSec`), cảnh ngắn hơn `VIDEO_SCENE_MIN_SEC` gộp vào cảnh kề (nối mô tả / lời).
- * Phương án cảnh mở đầu lấy đúng mốc của `scenes[0]`. Thuần — dùng chung server (đầu ra AI, body request) và web.
+ * Chuẩn hoá mốc giây của kịch bản (Story 10.3 — KHÔNG gộp cảnh: gộp hai cảnh của hai người nói phá luật "mỗi cảnh một
+ * người nói"):
+ * - co giãn theo tỉ lệ độ dài từng cảnh cho liền 0 → `durationSec`, làm tròn 0,1 giây (mọi cảnh dài 0 → chia đều);
+ * - cảnh nào < `VIDEO_SCENE_MIN_SEC` thì mượn giây từ cảnh dài nhất, khi còn khả thi (số cảnh ≤ `maxScenesFor`);
+ *   không khả thi thì giữ kết quả co giãn (`scriptIssues` báo lỗi);
+ * - phương án cảnh mở đầu lấy đúng mốc của `scenes[0]`.
+ * Thuần — dùng chung server (đầu ra AI, duyệt, tạo video) và web ("Chia lại thời gian").
  */
-export function normalizeScript(script: VideoScript, durationSec: number): VideoScript {
-  if (!script.scenes.length) return script
+export function normalizeScript<S extends Timed, T extends { hookOptions: S[]; scenes: S[] }>(script: T, durationSec: number): T {
+  const n = script.scenes.length
+  if (!n) return script
   const lengths = script.scenes.map((s) => (Number.isFinite(s.endSec - s.startSec) ? Math.max(0, s.endSec - s.startSec) : 0))
   const total = lengths.reduce((a, b) => a + b, 0)
   const weights = total > 0 ? lengths : lengths.map(() => 1)
-  const sum = total > 0 ? total : weights.length
+  const sum = total > 0 ? total : n
+  const end = Math.round(durationSec * 10)
+  // Mốc tính bằng phần mười giây (số nguyên) để mượn giây không sai số.
+  const bounds = [0]
   let acc = 0
-  let scenes = script.scenes.map((s, i) => {
-    const start = round1((acc / sum) * durationSec)
+  for (let i = 0; i < n; i++) {
     acc += weights[i]!
-    const end = i === script.scenes.length - 1 ? durationSec : round1((acc / sum) * durationSec)
-    return { ...s, startSec: start, endSec: end }
-  })
-  // Gộp cảnh quá ngắn vào cảnh kề (sau nó; cảnh cuối thì cảnh trước) tới khi không còn cảnh ngắn hoặc chỉ còn 1 cảnh.
-  for (;;) {
-    const i = scenes.findIndex((s) => round1(s.endSec - s.startSec) < VIDEO_SCENE_MIN_SEC)
-    if (i < 0 || scenes.length < 2) break
-    const [a, b] = i < scenes.length - 1 ? [i, i + 1] : [i - 1, i]
-    const first = scenes[a]!
-    const second = scenes[b]!
-    const merged = {
-      ...first,
-      startSec: first.startSec,
-      endSec: second.endSec,
-      shot: joinCut(first.shot, second.shot, VIDEO_SCENE_SHOT_MAX),
-      line: joinCut(first.line, second.line, VIDEO_SCENE_LINE_MAX),
-    }
-    scenes = [...scenes.slice(0, a), merged, ...scenes.slice(b + 1)]
+    bounds.push(i === n - 1 ? end : Math.round((acc / sum) * durationSec * 10))
   }
+  const tenths = script.scenes.map((_, i) => bounds[i + 1]! - bounds[i]!)
+  const min = VIDEO_SCENE_MIN_SEC * 10
+  if (n <= maxScenesFor(durationSec) && n * min <= end) {
+    for (let guard = 0; guard < n * 100; guard++) {
+      const i = tenths.findIndex((t) => t < min)
+      if (i < 0) break
+      const j = tenths.reduce((best, t, k) => (k !== i && (best < 0 || t > tenths[best]!) ? k : best), -1)
+      const give = j < 0 ? 0 : Math.min(min - tenths[i]!, tenths[j]! - min)
+      if (give <= 0) break
+      tenths[i]! += give
+      tenths[j]! -= give
+    }
+  }
+  let at = 0
+  const scenes = script.scenes.map((s, i) => {
+    const startSec = at / 10
+    at += tenths[i]!
+    return { ...s, startSec, endSec: i === n - 1 ? durationSec : at / 10 }
+  })
   const head = scenes[0]!
   const hookOptions = script.hookOptions.map((h) => ({ ...h, startSec: 0, endSec: head.endSec }))
   return { ...script, hookOptions, scenes }
 }
+
+/** Kịch bản có người nói nhưng người đó chưa có trong `onScreen` → thêm vào (chỉ khi `voice='dialogue'`). Thuần. */
+export function withSpeakersOnScreen<T extends { hookOptions: VideoSceneDraft[]; scenes: VideoSceneDraft[] }>(script: T, voice: VideoVoice): T {
+  if (voice !== 'dialogue') return script
+  const fix = (s: VideoSceneDraft): VideoSceneDraft =>
+    s.speaker && !s.onScreen.includes(s.speaker) && s.onScreen.length < VIDEO_CAST_MAX
+      ? { ...s, onScreen: VIDEO_CAST_KEYS.filter((k) => k === s.speaker || s.onScreen.includes(k)) }
+      : s
+  return { ...script, hookOptions: script.hookOptions.map(fix), scenes: script.scenes.map(fix) }
+}
+
+/** Lỗi chặn duyệt + cảnh báo của một kịch bản. */
+export interface ScriptIssues {
+  blocking: string[]
+  warnings: string[]
+}
+
+/**
+ * Kiểm cấu trúc kịch bản (Story 10.3, thuần): chặn duyệt khi mốc giây không liền 0 → thời lượng, cảnh < 4 giây, quá
+ * `maxScenesFor` cảnh, người nói không khớp kiểu giọng / dàn vai; chỉ cảnh báo khi cảnh > 8 giây, lời một cảnh vượt
+ * `floor(giây × 4,5)` âm tiết, tổng lời vượt `speechBudget`, lời còn chữ số đọc được (như `spellNumbersVi`). Ô trống do
+ * schema chặt bắt (không ở đây).
+ */
+export function scriptIssues(
+  brief: Pick<VideoBriefDraft, 'durationSec' | 'voice'>,
+  story: { cast: readonly { key: VideoCastKey }[] } | null,
+  script: { scenes: readonly VideoSceneDraft[] },
+): ScriptIssues {
+  const blocking: string[] = []
+  const warnings: string[] = []
+  const d = brief.durationSec
+  const scenes = script.scenes
+  const keys = new Set<string>(story?.cast.map((c) => c.key) ?? [])
+  if (!scenes.length) return { blocking: ['Cần ít nhất 1 cảnh'], warnings }
+  const same = (a: number, b: number) => Math.abs(a - b) < 1e-6
+  const contiguous = scenes.every((s, i) => (i === 0 ? same(s.startSec, 0) : same(s.startSec, scenes[i - 1]!.endSec)) && s.endSec > s.startSec)
+  if (!contiguous || !same(scenes.at(-1)!.endSec, d)) blocking.push(`Mốc giây phải nối liền từ 0 tới ${d} — bấm "Chia lại thời gian"`)
+  const max = maxScenesFor(d)
+  if (scenes.length > max) blocking.push(`Tối đa ${max} cảnh cho ${d} giây`)
+  scenes.forEach((s, i) => {
+    const n = i + 1
+    const sec = round1(s.endSec - s.startSec)
+    const line = s.line.trim()
+    if (sec < VIDEO_SCENE_MIN_SEC) blocking.push(`Cảnh ${n} ngắn hơn ${VIDEO_SCENE_MIN_SEC} giây — Muse tạo tối thiểu ${VIDEO_SCENE_MIN_SEC} giây`)
+    if (brief.voice === 'dialogue' && line && !keys.has(s.speaker)) blocking.push(`Cảnh ${n}: chọn người nói`)
+    if (brief.voice === 'voiceover' && s.speaker) blocking.push(`Cảnh ${n}: video dùng giọng đọc — bỏ người nói`)
+    if (brief.voice === 'none' && line) blocking.push(`Cảnh ${n}: video không lời — xoá lời`)
+    if (s.onScreen.some((k) => !keys.has(k))) blocking.push(`Cảnh ${n}: có vai không còn trong dàn vai`)
+    if (sec > VIDEO_SCENE_MAX_SEC) warnings.push(`Cảnh ${n} dài hơn ${VIDEO_SCENE_MAX_SEC} giây — khẩu hình dễ lệch`)
+    const used = countSyllables(line)
+    const budget = Math.floor(Math.max(0, sec) * VIDEO_SYLLABLES_PER_SEC)
+    if (used > budget) warnings.push(`Cảnh ${n}: lời ${used} âm tiết, quá ${budget} — nói không kịp`)
+    // Chỉ báo số đọc được thành chữ (số dính chữ như "B5" là tên riêng — `spellNumbersVi` không đụng).
+    if (spellNumbersVi(line) !== line) warnings.push(`Cảnh ${n}: lời còn chữ số — bấm "Đổi số thành chữ"`)
+  })
+  const used = scriptSyllables(script)
+  const budget = speechBudget(d)
+  if (used > budget) warnings.push(`Tổng lời ${used} / ${budget} âm tiết — dài quá, Muse có thể nói không kịp`)
+  return { blocking, warnings }
+}
+
+/* ---------- Đọc số thành chữ (Story 10.3) ---------- */
+
+const DIGITS = ['không', 'một', 'hai', 'ba', 'bốn', 'năm', 'sáu', 'bảy', 'tám', 'chín'] as const
+
+/** Đọc một nhóm ba chữ số. `full` = nhóm đứng sau nhóm lớn hơn (đọc cả "không trăm", "linh"). */
+function readTriple(n: number, full: boolean): string {
+  const h = Math.floor(n / 100)
+  const t = Math.floor((n % 100) / 10)
+  const u = n % 10
+  const words: string[] = []
+  if (h > 0 || full) words.push(DIGITS[h]!, 'trăm')
+  if (t === 0) {
+    if (u > 0) words.push(...(h > 0 || full ? ['linh', DIGITS[u]!] : [DIGITS[u]!]))
+  } else {
+    words.push(t === 1 ? 'mười' : `${DIGITS[t]!} mươi`)
+    if (u === 5) words.push('lăm')
+    else if (u === 1 && t > 1) words.push('mốt')
+    else if (u === 4 && t > 1) words.push('tư')
+    else if (u > 0) words.push(DIGITS[u]!)
+  }
+  return words.join(' ')
+}
+
+const SCALES = ['', 'nghìn', 'triệu', 'tỷ'] as const
+
+/** Số nguyên không âm tới hàng trăm tỷ → chữ tiếng Việt; lớn hơn → `null`. */
+export function readIntegerVi(n: number): string | null {
+  if (!Number.isSafeInteger(n) || n < 0 || n >= 1e12) return null
+  if (n === 0) return 'không'
+  const groups: number[] = []
+  for (let x = n; x > 0; x = Math.floor(x / 1000)) groups.push(x % 1000)
+  const words: string[] = []
+  for (let i = groups.length - 1; i >= 0; i--) {
+    const g = groups[i]!
+    if (g === 0) continue
+    words.push(readTriple(g, words.length > 0))
+    if (SCALES[i]) words.push(SCALES[i]!)
+  }
+  return words.join(' ')
+}
+
+/** Đơn vị liền sau số → chữ (khớp không phân biệt hoa thường; dài trước ngắn sau). */
+const UNIT_WORDS: [string, string][] = [
+  ['vnđ', 'đồng'],
+  ['vnd', 'đồng'],
+  ['đồng', 'đồng'],
+  ['kg', 'ki-lô-gam'],
+  ['ml', 'mi-li-lít'],
+  ['cm', 'xăng-ti-mét'],
+  ['mm', 'mi-li-mét'],
+  ['k', 'nghìn'],
+  ['g', 'gam'],
+  ['l', 'lít'],
+  ['m', 'mét'],
+  ['đ', 'đồng'],
+  ['₫', 'đồng'],
+  ['%', 'phần trăm'],
+]
+const UNIT_OF = new Map(UNIT_WORDS)
+const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+/**
+ * Số: phần nguyên + các nhóm phân cách nghìn (`.` / `,` theo sau ĐÚNG 3 chữ số) + phần thập phân tuỳ chọn; đơn vị liền
+ * sau (cách tối đa một dấu cách). Số dính chữ ở trước / sau (B5, 24h) không đụng tới.
+ */
+const NUMBER_RE = new RegExp(
+  `(?<![\\p{L}\\p{N}])(\\d+(?:[.,]\\d{3}(?!\\d))*)(?:[.,](\\d+))?(?:\\s?(${UNIT_WORDS.map(([u]) => escapeRe(u)).join('|')}))?(?![\\p{L}\\p{N}])`,
+  'giu',
+)
+
+function readNumberToken(intPart: string, decimals: string | undefined): string | null {
+  const digits = intPart.replace(/[.,]/g, '')
+  // Số mở đầu bằng 0 (mã, số điện thoại) → đọc từng chữ số.
+  const int = digits.length > 1 && digits.startsWith('0') ? digits.split('').map((c) => DIGITS[Number(c)]!).join(' ') : readIntegerVi(Number(digits))
+  if (int === null) return null
+  if (decimals === undefined) return int
+  const zeros = decimals.match(/^0*/)![0].length
+  const rest = decimals.slice(zeros)
+  const restWords = rest ? readIntegerVi(Number(rest)) : null
+  if (rest && restWords === null) return null
+  return [int, 'phẩy', ...Array<string>(zeros).fill('không'), ...(restWords ? [restWords] : [])].join(' ')
+}
+
+/**
+ * Đổi số trong lời thành chữ tiếng Việt (Story 10.3, thuần, tất định): "Giá chỉ 199k, giảm 20%" → "Giá chỉ một trăm chín
+ * mươi chín nghìn, giảm hai mươi phần trăm". Đọc đúng luật mười / mươi, mốt, lăm, tư, linh, "không trăm"; `.` / `,` theo
+ * sau đúng 3 chữ số là phân cách nghìn, còn lại là thập phân ("phẩy"); đơn vị đ / ₫ / vnđ / vnd / đồng, k, %, kg, g, ml,
+ * l, cm, mm, m. Không đụng chữ quanh số; số quá hàng trăm tỷ giữ nguyên.
+ */
+export function spellNumbersVi(text: string): string {
+  return text.replace(NUMBER_RE, (match: string, intPart: string, decimals: string | undefined, unit: string | undefined) => {
+    const words = readNumberToken(intPart, decimals)
+    if (words === null) return match
+    return unit ? `${words} ${UNIT_OF.get(unit.toLowerCase()) ?? unit}` : words
+  })
+}
+
+/** `spellNumbersVi` cho mọi lời của kịch bản (cả phương án mở đầu). */
+export function spellScriptNumbers<T extends { hookOptions: VideoSceneDraft[]; scenes: VideoSceneDraft[] }>(script: T): T {
+  const fix = (s: VideoSceneDraft) => ({ ...s, line: spellNumbersVi(s.line) })
+  return { ...script, hookOptions: script.hookOptions.map(fix), scenes: script.scenes.map(fix) }
+}
+
+/* ---------- Dấu bước (Story 10.3) ---------- */
+
+/** JSON ổn định: khoá object theo thứ tự, bỏ trường `undefined` (như `JSON.stringify`). */
+function stableJson(value: unknown): string {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value) ?? 'null'
+  if (Array.isArray(value)) return `[${value.map((v) => (v === undefined ? 'null' : stableJson(v))).join(',')}]`
+  const obj = value as Record<string, unknown>
+  const keys = Object.keys(obj)
+    .filter((k) => obj[k] !== undefined)
+    .sort()
+  return `{${keys.map((k) => `${JSON.stringify(k)}:${stableJson(obj[k])}`).join(',')}}`
+}
+
+/**
+ * Dấu nội dung một bước: JSON ổn định (khoá theo thứ tự) rồi băm FNV-1a 32 bit trên byte UTF-8, ra 8 ký tự hex. Thuần,
+ * dùng chung server và web (duyệt = lưu dấu; bước sau ghi dấu bước trước lúc tạo để biết "Bước trước đã đổi").
+ */
+export function stepFingerprint(value: unknown): string {
+  const text = stableJson(value)
+  let hash = 0x811c9dc5
+  const add = (byte: number) => {
+    hash ^= byte
+    hash = Math.imul(hash, 0x01000193) >>> 0
+  }
+  for (const ch of text) {
+    const cp = ch.codePointAt(0)!
+    if (cp < 0x80) add(cp)
+    else if (cp < 0x800) {
+      add(0xc0 | (cp >> 6))
+      add(0x80 | (cp & 0x3f))
+    } else if (cp < 0x10000) {
+      add(0xe0 | (cp >> 12))
+      add(0x80 | ((cp >> 6) & 0x3f))
+      add(0x80 | (cp & 0x3f))
+    } else {
+      add(0xf0 | (cp >> 18))
+      add(0x80 | ((cp >> 12) & 0x3f))
+      add(0x80 | ((cp >> 6) & 0x3f))
+      add(0x80 | (cp & 0x3f))
+    }
+  }
+  return hash.toString(16).padStart(8, '0')
+}
+
+/* ---------- Dự án video (Story 10.3) ---------- */
+
+/** Các bước của quy trình. Thanh 6 bước: 1 Brief · 2 Kịch bản (`story` + `script`) · 3 Nhân vật · 4 Storyboard · 5 Video · 6 Hoàn thiện. */
+export const VIDEO_PROJECT_STEPS = ['brief', 'story', 'script', 'characters', 'storyboard', 'video', 'finish'] as const
+export const VideoProjectStep = z.enum(VIDEO_PROJECT_STEPS)
+export type VideoProjectStep = z.infer<typeof VideoProjectStep>
+/** Các bước đã làm ở Story 10.3 (bước khác hiện "Sắp có"). */
+export const VIDEO_PROJECT_ACTIVE_STEPS = ['brief', 'story', 'script', 'video'] as const satisfies readonly VideoProjectStep[]
+
+/** Lịch sử phiên bản cốt truyện / kịch bản giữ tối đa bấy nhiêu bản. */
+export const VIDEO_VERSIONS_MAX = 10
+/** Góp ý cho AI sửa tối đa bấy nhiêu ký tự. */
+export const VIDEO_FEEDBACK_MAX = 500
+/** Danh sách dự án trả tối đa bấy nhiêu dự án mới sửa gần nhất. */
+export const VIDEO_PROJECTS_LIST_MAX = 50
+/** Tên dự án khi chưa có tiêu đề cốt truyện / tên sản phẩm. */
+export const VIDEO_PROJECT_UNTITLED = 'Dự án mới'
+
+/** Nguồn một phiên bản: AI viết mới · AI sửa theo góp ý · chủ shop sửa tay · lấy lại bản cũ. */
+export const VIDEO_VERSION_SOURCES = ['ai', 'revise', 'manual', 'restore'] as const
+export const VideoVersionSource = z.enum(VIDEO_VERSION_SOURCES)
+export type VideoVersionSource = z.infer<typeof VideoVersionSource>
+
+const versionOf = <T extends z.ZodType>(content: T) =>
+  z.object({ id: z.uuid(), at: IsoDateTime, source: VideoVersionSource, feedback: z.string(), content })
+export const VideoStoryVersion = versionOf(VideoStoryDraft)
+export type VideoStoryVersion = z.output<typeof VideoStoryVersion>
+export const VideoScriptVersion = versionOf(VideoScriptDraft)
+export type VideoScriptVersion = z.output<typeof VideoScriptVersion>
+
+/** Ảnh tham khảo theo thứ tự `brief.references`; `url` null = ảnh đã bị xoá. */
+export const VideoReferenceUrl = z.object({ assetId: z.uuid(), url: z.url().nullable() })
+export type VideoReferenceUrl = z.infer<typeof VideoReferenceUrl>
+
+/**
+ * Một dự án video. `approved.*` chỉ `true` khi dấu đã duyệt bằng dấu hiện tại; `stale.*` = bước trước đã đổi so với lúc
+ * viết bước này. `storyVersions` / `scriptVersions` mới nhất trước.
+ */
+export const VideoProjectDto = z.object({
+  id: z.uuid(),
+  /** `story.title`, không có thì `brief.productName`, không có nữa thì "Dự án mới". */
+  title: z.string(),
+  brief: VideoBriefDraft,
+  story: VideoStoryDraft.nullable(),
+  script: VideoScriptDraft.nullable(),
+  prompt: z.string().nullable(),
+  /** Prompt đã sửa tay (không phải bản AI ghép nguyên). */
+  promptManual: z.boolean(),
+  references: z.array(VideoReferenceUrl),
+  revision: z.number().int().nonnegative(),
+  approved: z.object({ brief: z.boolean(), story: z.boolean(), script: z.boolean() }),
+  stale: z.object({ story: z.boolean(), script: z.boolean(), prompt: z.boolean() }),
+  storyVersions: z.array(VideoStoryVersion),
+  scriptVersions: z.array(VideoScriptVersion),
+  createdAt: IsoDateTime,
+  updatedAt: IsoDateTime,
+})
+export type VideoProjectDto = z.infer<typeof VideoProjectDto>
+
+/** Một dòng danh sách dự án. `step` = bước xa nhất đã tới. */
+export const VideoProjectSummary = z.object({
+  id: z.uuid(),
+  title: z.string(),
+  productName: z.string(),
+  step: VideoProjectStep,
+  updatedAt: IsoDateTime,
+})
+export type VideoProjectSummary = z.infer<typeof VideoProjectSummary>
+
+/** `GET /api/v1/studio/projects` — `VIDEO_PROJECTS_LIST_MAX` dự án mới sửa gần nhất. */
+export const VideoProjectsResponse = z.object({ projects: z.array(VideoProjectSummary) })
+export type VideoProjectsResponse = z.infer<typeof VideoProjectsResponse>
+
+/** `POST /api/v1/studio/projects` → 201 `VideoProjectDto`: dự án mới với brief nháp, hoặc dựng từ một video 10.2 cũ. */
+export const CreateVideoProjectRequest = z.union([
+  z.object({ brief: VideoBriefDraft.optional() }).strict(),
+  z.object({ fromJobId: z.uuid() }).strict(),
+])
+export type CreateVideoProjectRequest = z.input<typeof CreateVideoProjectRequest>
+
+const Revision = z.number().int().nonnegative()
+
+/** `PATCH /api/v1/studio/projects/:id` — lưu tự động (bản nháp lỏng); `revision` lệch → 409 `VERSION_CONFLICT`. */
+export const PatchVideoProjectRequest = z
+  .object({
+    revision: Revision,
+    brief: VideoBriefDraft.optional(),
+    story: VideoStoryDraft.optional(),
+    script: VideoScriptDraft.optional(),
+    prompt: z.string().max(VIDEO_PROMPT_MAX, `Prompt tối đa ${VIDEO_PROMPT_MAX} ký tự`).optional(),
+  })
+  .strict()
+export type PatchVideoProjectRequest = z.input<typeof PatchVideoProjectRequest>
+
+/** `POST /api/v1/studio/projects/:id/approve` — duyệt một bước (kiểm chặt). */
+export const ApproveVideoProjectRequest = z.object({ revision: Revision, step: z.enum(['brief', 'story', 'script']) }).strict()
+export type ApproveVideoProjectRequest = z.input<typeof ApproveVideoProjectRequest>
+
+/** `POST /api/v1/studio/projects/:id/keep` — "Giữ nguyên": bước này hết "Bước trước đã đổi", không gọi AI. */
+export const KeepVideoProjectRequest = z.object({ revision: Revision, step: z.enum(['story', 'script', 'prompt']) }).strict()
+export type KeepVideoProjectRequest = z.input<typeof KeepVideoProjectRequest>
+
+/** `POST /api/v1/studio/projects/:id/{story|script|prompt}` — AI viết (có `feedback` và đã có bản → sửa theo góp ý). */
+export const VideoAiRequest = z
+  .object({
+    revision: Revision,
+    feedback: z.string().trim().max(VIDEO_FEEDBACK_MAX, `Góp ý tối đa ${VIDEO_FEEDBACK_MAX} ký tự`).optional(),
+  })
+  .strict()
+export type VideoAiRequest = z.input<typeof VideoAiRequest>
+
+/** `POST /api/v1/studio/projects/:id/restore` — lấy một phiên bản ra làm hiện tại. */
+export const RestoreVersionRequest = z.object({ revision: Revision, kind: z.enum(['story', 'script']), versionId: z.uuid() }).strict()
+export type RestoreVersionRequest = z.input<typeof RestoreVersionRequest>
 
 /* ---------- Request / response ---------- */
 
@@ -283,27 +746,12 @@ export const MuseConfirmRequest = z
   .strict()
 export type MuseConfirmRequest = z.infer<typeof MuseConfirmRequest>
 
-/** `POST /api/v1/studio/script` — brief → kịch bản tiếng Việt (AI, không lưu). */
-export const VideoScriptRequest = z.object({ brief: VideoBrief }).strict()
-export type VideoScriptRequest = z.input<typeof VideoScriptRequest>
-export type ParsedVideoScriptRequest = z.output<typeof VideoScriptRequest>
-
-export const VideoScriptResponse = z.object({ script: VideoScript })
-export type VideoScriptResponse = z.infer<typeof VideoScriptResponse>
-
-/** `POST /api/v1/studio/prompt` — brief + kịch bản → prompt Muse nhiều cảnh (tiếng Anh, lời tiếng Việt giữ nguyên văn). */
-export const VideoPromptRequest = z.object({ brief: VideoBrief, script: VideoScript }).strict()
-export type VideoPromptRequest = z.input<typeof VideoPromptRequest>
-export type ParsedVideoPromptRequest = z.output<typeof VideoPromptRequest>
-
-export const VideoPromptResponse = z.object({ prompt: z.string().min(1).max(VIDEO_AI_PROMPT_MAX) })
-export type VideoPromptResponse = z.infer<typeof VideoPromptResponse>
-
 /**
- * `POST /api/v1/studio/jobs` → 202 `VideoJobDto` (`queued`). `referenceAssetIds` = ảnh tải lên (`POST /media-assets`); có
- * `brief` thì phải đúng thứ tự `brief.references` (server kiểm). `brief` / `script` lưu kèm để "Tạo lại" / "Dùng lại kịch bản".
+ * Biến thể "tự viết prompt" / "Tạo lại" của `POST /api/v1/studio/jobs` (10.1 / 10.2). `referenceAssetIds` = ảnh tải lên
+ * (`POST /media-assets`); có `brief` thì phải đúng thứ tự `brief.references` (server kiểm). `brief` / `script` lưu kèm để
+ * "Tạo lại" / "Dùng lại kịch bản".
  */
-export const CreateVideoJobRequest = z
+export const CreateVideoJobPromptRequest = z
   .object({
     idea: z.string().trim().max(VIDEO_IDEA_MAX, `Ý tưởng tối đa ${VIDEO_IDEA_MAX} ký tự`).optional(),
     prompt: z
@@ -322,8 +770,23 @@ export const CreateVideoJobRequest = z
     script: VideoScript.optional(),
   })
   .strict()
+export type CreateVideoJobPromptRequest = z.input<typeof CreateVideoJobPromptRequest>
+export type ParsedCreateVideoJobPromptRequest = z.output<typeof CreateVideoJobPromptRequest>
+
+/** Biến thể "Tạo nhanh 1 lần" từ dự án (Story 10.3): server lấy prompt, brief, kịch bản, ảnh từ dự án. */
+export const CreateProjectVideoJobRequest = z.object({ projectId: z.uuid() }).strict()
+export type CreateProjectVideoJobRequest = z.infer<typeof CreateProjectVideoJobRequest>
+
+/** `POST /api/v1/studio/jobs` → 202 `VideoJobDto` (`queued`): hợp của hai biến thể. */
+export const CreateVideoJobRequest = z.union([CreateProjectVideoJobRequest, CreateVideoJobPromptRequest])
 export type CreateVideoJobRequest = z.input<typeof CreateVideoJobRequest>
 export type ParsedCreateVideoJobRequest = z.output<typeof CreateVideoJobRequest>
+
+/** Parse body `POST /studio/jobs` theo đúng biến thể (có khoá `projectId` → biến thể dự án) để lỗi chỉ đúng ô. */
+export function parseCreateVideoJobRequest(body: unknown): ParsedCreateVideoJobRequest {
+  const isProject = typeof body === 'object' && body !== null && 'projectId' in body
+  return isProject ? CreateProjectVideoJobRequest.parse(body) : CreateVideoJobPromptRequest.parse(body)
+}
 
 /** Một video đã lưu trên Cloudinary (`url` công khai, phát / tải trực tiếp). */
 export const StudioVideoDto = z.object({ url: z.url(), bytes: z.number().int().nonnegative(), format: z.string() })
@@ -337,7 +800,7 @@ export const VideoJobDto = z.object({
   durationSec: VideoDuration,
   referenceCount: z.number().int().nonnegative(),
   /** Ảnh tham khảo theo thứ tự gửi Muse; `url` null = ảnh đã bị xoá (Tạo lại sẽ báo lỗi ảnh). */
-  references: z.array(z.object({ assetId: z.uuid(), url: z.url().nullable() })),
+  references: z.array(VideoReferenceUrl),
   status: VideoJobStatus,
   errorCode: VideoJobErrorCode.nullable(),
   videos: z.array(StudioVideoDto),
@@ -347,6 +810,8 @@ export const VideoJobDto = z.object({
   /** Brief / kịch bản lưu kèm (Story 10.2); job tự viết prompt hoặc dữ liệu cũ hỏng → null. */
   brief: VideoBrief.nullable(),
   script: VideoScript.nullable(),
+  /** Dự án tạo ra video (Story 10.3); null = tự viết prompt / video cũ / dự án đã xoá. */
+  projectId: z.uuid().nullable(),
 })
 export type VideoJobDto = z.infer<typeof VideoJobDto>
 

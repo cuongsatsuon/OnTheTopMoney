@@ -23,6 +23,8 @@ export const AI_FEATURE_CATEGORY: Record<AiFeature, AiCategory> = {
   studio_prompt: 'content',
   // Story 10.2: viết kịch bản video (model chữ).
   studio_script: 'content',
+  // Story 10.3: viết cốt truyện video (model chữ).
+  studio_story: 'content',
   image_generate: 'image',
 }
 

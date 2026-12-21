@@ -6,9 +6,12 @@
 // - `error_code` có đúng khi `failed` (`VideoJobErrorCode`).
 // - Story 10.2: `brief` / `script` — brief + kịch bản của trình hướng dẫn (jsonb, `VideoBrief` / `VideoScript`) để "Tạo lại" /
 //   "Dùng lại kịch bản"; null = tự viết prompt hoặc job trước 10.2. Đọc lại luôn qua schema (dòng hỏng → null).
+// - Story 10.3: `video_projects` — mỗi video là một dự án lưu trên server (brief nháp, cốt truyện, kịch bản, prompt, dấu
+//   duyệt từng bước, lịch sử phiên bản). Dự án sinh nhiều job (`video_jobs.project_id`, xoá dự án → null; job vẫn chụp lại
+//   brief / kịch bản lúc tạo để "Tạo lại" không phụ thuộc dự án đã sửa). jsonb đọc lại luôn qua schema (dòng hỏng → mặc định).
 import { VIDEO_ASPECTS, VIDEO_DURATIONS, VIDEO_JOB_STATUSES } from '@ottm/shared'
 import { sql } from 'drizzle-orm'
-import { check, index, integer, jsonb, pgTable, text, timestamp, uuid } from 'drizzle-orm/pg-core'
+import { boolean, check, index, integer, jsonb, pgTable, text, timestamp, uuid } from 'drizzle-orm/pg-core'
 
 const inList = (xs: readonly (string | number)[]) => sql.raw(xs.map((s) => (typeof s === 'number' ? String(s) : `'${s}'`)).join(', '))
 
@@ -19,6 +22,46 @@ export interface StoredStudioVideo {
   bytes: number
   format: string
 }
+
+/** Dấu nội dung lúc duyệt từng bước (`stepFingerprint`); thiếu = chưa duyệt. */
+export interface StoredApprovals {
+  brief?: string
+  story?: string
+  script?: string
+}
+
+export const videoProjects = pgTable(
+  'video_projects',
+  {
+    id: uuid('id').primaryKey().default(sql`uuidv7()`),
+    /** `VideoBriefDraft` — `unknown` vì đọc lại phải qua schema. */
+    brief: jsonb('brief').$type<unknown>().notNull(),
+    /** `VideoStoryDraft`; null = chưa có cốt truyện. */
+    story: jsonb('story').$type<unknown>(),
+    /** Dấu brief lúc viết cốt truyện (lệch dấu hiện tại = "Bước trước đã đổi"). */
+    storyBasedOn: text('story_based_on'),
+    /** `VideoScriptDraft`; null = chưa có kịch bản. */
+    script: jsonb('script').$type<unknown>(),
+    /** Dấu cốt truyện (`{brief, story}`) lúc viết kịch bản. */
+    scriptBasedOn: text('script_based_on'),
+    /** Prompt Muse (AI ghép hoặc sửa tay). */
+    prompt: text('prompt'),
+    /** Dấu kịch bản (`{brief, story, script}`) lúc ghép prompt. */
+    promptBasedOn: text('prompt_based_on'),
+    promptManual: boolean('prompt_manual').notNull().default(false),
+    approvals: jsonb('approvals').$type<StoredApprovals>().notNull().default(sql`'{}'::jsonb`),
+    /** Lịch sử cốt truyện / kịch bản (`VideoStoryVersion[]` / `VideoScriptVersion[]`, mới nhất trước, ≤ 10). */
+    storyVersions: jsonb('story_versions').$type<unknown[]>().notNull().default(sql`'[]'::jsonb`),
+    scriptVersions: jsonb('script_versions').$type<unknown[]>().notNull().default(sql`'[]'::jsonb`),
+    /** Tăng mỗi lần ghi — lưu tự động / AI ghi kèm `revision` đã đọc, lệch → 409. */
+    revision: integer('revision').notNull().default(0),
+    createdAt: timestamp('created_at', { withTimezone: true, precision: 3 }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true, precision: 3 }).notNull().defaultNow(),
+  },
+  (t) => [index('video_projects_updated_at_idx').on(t.updatedAt)],
+)
+
+export type VideoProjectRow = typeof videoProjects.$inferSelect
 
 export const videoJobs = pgTable(
   'video_jobs',
@@ -42,6 +85,8 @@ export const videoJobs = pgTable(
     brief: jsonb('brief').$type<unknown>(),
     /** `VideoScript` (Story 10.2). */
     script: jsonb('script').$type<unknown>(),
+    /** Dự án tạo ra job (Story 10.3); null = tự viết prompt / job cũ / dự án đã xoá. */
+    projectId: uuid('project_id').references(() => videoProjects.id, { onDelete: 'set null' }),
     createdAt: timestamp('created_at', { withTimezone: true, precision: 3 }).notNull().defaultNow(),
     /** Lúc worker nhận job (`queued` → `running`). */
     startedAt: timestamp('started_at', { withTimezone: true, precision: 3 }),
@@ -51,6 +96,7 @@ export const videoJobs = pgTable(
   (t) => [
     index('video_jobs_created_at_idx').on(t.createdAt),
     index('video_jobs_status_idx').on(t.status),
+    index('video_jobs_project_id_idx').on(t.projectId),
     check('video_jobs_status_check', sql`${t.status} in (${inList(VIDEO_JOB_STATUSES)})`),
     check('video_jobs_aspect_check', sql`${t.aspect} in (${inList(VIDEO_ASPECTS)})`),
     check('video_jobs_duration_check', sql`${t.durationSec} in (${inList(VIDEO_DURATIONS)})`),

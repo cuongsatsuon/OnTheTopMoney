@@ -1,7 +1,9 @@
-// Xưởng video — phần chạy trong request (Story 10.1 / 10.2, AD-25): trạng thái sidecar + phiên Muse, đăng nhập OTP (chuyển
-// tiếp sang sidecar), "AI viết kịch bản" + "Ghép prompt" (model chữ, không lưu), tạo / liệt kê / xoá video.
+// Xưởng video — phần chạy trong request (Story 10.1 / 10.2 / 10.3, AD-25): trạng thái sidecar + phiên Muse, đăng nhập OTP
+// (chuyển tiếp sang sidecar), tạo / liệt kê / xoá video. AI viết cốt truyện / kịch bản / ghép prompt nằm ở `projects.ts`
+// (Story 10.3: theo dự án, lưu trên server).
 // - Không log email, OTP, brief, kịch bản, prompt; sidecar trả lỗi đã phân loại → mã API (`studioFailure`).
 // - Story 10.2: job lưu kèm `brief` / `script` (jsonb) — đọc lại qua schema, dòng hỏng → null (không 500).
+// - Story 10.3: job tạo từ dự án lưu `project_id` (xoá dự án → null).
 // - Tạo video: kiểm cấu hình, ảnh tham khảo, phiên Muse, số video đang chạy → ghi `video_jobs` + enqueue `studio.generate`
 //   cùng transaction. Job KHÔNG retry (Muse có thể đã trừ lượt) — chủ shop tự bấm tạo lại.
 import {
@@ -10,17 +12,12 @@ import {
   VideoBrief,
   VideoScript,
   normalizeScript,
-  type BrandProfileDto,
-  type ParsedCreateVideoJobRequest,
-  type ParsedVideoPromptRequest,
-  type ParsedVideoScriptRequest,
+  type ParsedCreateVideoJobPromptRequest,
   type StudioStatusResponse,
   type VideoAspect,
   type VideoDuration,
   type VideoJobDto,
   type VideoJobErrorCode,
-  type VideoPromptResponse,
-  type VideoScriptResponse,
 } from '@ottm/shared'
 import { and, desc, eq, inArray, sql } from 'drizzle-orm'
 import type { MediaStores } from '../../adapters/media/index.ts'
@@ -29,17 +26,8 @@ import { bossDbFor, type Db, type DbExecutor } from '../../platform/db/index.ts'
 import { AppError } from '../../platform/errors/index.ts'
 import type { JobSender } from '../../platform/jobs/index.ts'
 import type { Logger } from '../../platform/log/index.ts'
-import {
-  assembleMusePrompt,
-  buildVideoScenesPrompt,
-  buildVideoScriptPrompt,
-  generateText,
-  parseVideoScenesOutput,
-  parseVideoScriptOutput,
-  type AiDeps,
-  type VideoBrand,
-} from '../ai/index.ts'
-import { commonBrandProfile, uploadedImagesById } from '../content/index.ts'
+import type { AiDeps } from '../ai/index.ts'
+import { uploadedImagesById } from '../content/index.ts'
 import { videoJobs, type VideoJobRow } from './schema.ts'
 
 /** Job `running` quá lâu (worker chết / job hết hạn) → coi như lỗi. Lớn hơn hạn job `studio.generate` (900 giây). */
@@ -118,67 +106,6 @@ export async function logoutMuse(deps: Pick<StudioDeps, 'studio'>): Promise<Stud
   return { configured: true, reachable: true, loggedIn: res.loggedIn, pendingLogin: res.pendingLogin }
 }
 
-/** Hồ sơ thương hiệu chung → phần prompt video dùng (không giá — không in giá lên video). */
-function videoBrandOf(brand: BrandProfileDto | null): VideoBrand | null {
-  if (!brand) return null
-  return {
-    name: brand.name,
-    industry: brand.industry,
-    audience: brand.audience,
-    tones: brand.tones,
-    colors: brand.colors,
-    products: brand.products.map((p) => ({ name: p.name })),
-    bannedWords: brand.bannedWords,
-  }
-}
-
-const aiEmpty = (what: string) => new AppError('AI_PROVIDER_ERROR', 502, { message: `AI chưa ${what} được, thử lại.` })
-
-/**
- * "AI viết kịch bản" (Story 10.2): brief + hồ sơ thương hiệu chung của các trang trong Phạm vi → kịch bản tiếng Việt
- * (`feature=studio_script`, structured output), chuẩn hoá mốc giây; `voice='none'` → mọi lời rỗng. Lỗi gateway ném lên
- * giữ nguyên mã; JSON rỗng / sai schema → `AI_PROVIDER_ERROR` 502. Không lưu, không log.
- */
-export async function writeVideoScript(deps: StudioPromptDeps, input: ParsedVideoScriptRequest, signal: AbortSignal): Promise<VideoScriptResponse> {
-  const { brief } = input
-  const brand = videoBrandOf(await commonBrandProfile(deps.db, brief.pageIds))
-  const prompt = buildVideoScriptPrompt({ brief, brand })
-  const res = await generateText(deps, {
-    feature: 'studio_script',
-    instructions: prompt.instructions,
-    input: prompt.input,
-    maxOutputTokens: prompt.maxOutputTokens,
-    jsonSchema: prompt.jsonSchema,
-    signal,
-  })
-  const script = parseVideoScriptOutput(res.text, brief)
-  if (!script) throw aiEmpty('viết kịch bản')
-  return { script }
-}
-
-/**
- * "Ghép prompt" (Story 10.2): kịch bản đã duyệt → model chữ dịch từng cảnh sang tiếng Anh (`feature=studio_prompt`,
- * structured output; không thấy lời thoại) → server ghép prompt Muse theo khuôn cố định (`assembleMusePrompt`). Số cảnh lệch
- * / JSON hỏng → `AI_PROVIDER_ERROR` 502. Không lưu, không log.
- */
-export async function writeVideoPrompt(deps: StudioPromptDeps, input: ParsedVideoPromptRequest, signal: AbortSignal): Promise<VideoPromptResponse> {
-  const { brief } = input
-  const script = normalizeScript(input.script, brief.durationSec)
-  const brand = videoBrandOf(await commonBrandProfile(deps.db, brief.pageIds))
-  const prompt = buildVideoScenesPrompt({ brief, script, brand })
-  const res = await generateText(deps, {
-    feature: 'studio_prompt',
-    instructions: prompt.instructions,
-    input: prompt.input,
-    maxOutputTokens: prompt.maxOutputTokens,
-    jsonSchema: prompt.jsonSchema,
-    signal,
-  })
-  const scenes = parseVideoScenesOutput(res.text, script.scenes.length)
-  if (!scenes) throw aiEmpty('ghép được prompt')
-  return { prompt: assembleMusePrompt({ brief, script, scenes }) }
-}
-
 /** Job đang chờ / đang tạo đã quá hạn (worker chết, job mất) — hiển thị như lỗi, cron `studio.sweep` chốt hẳn. */
 export function isStaleVideoJob(row: Pick<VideoJobRow, 'status' | 'createdAt' | 'startedAt'>, now: Date): boolean {
   if (row.status === 'running') return now.getTime() - (row.startedAt ?? row.createdAt).getTime() > VIDEO_RUNNING_STALE_MS
@@ -212,6 +139,7 @@ export function toVideoJobDto(row: VideoJobRow, now: Date, images: ReadonlyMap<s
     finishedAt: stale ? null : (row.finishedAt?.toISOString() ?? null),
     brief: parseStored<VideoBrief>(VideoBrief, row.brief),
     script: parseStored<VideoScript>(VideoScript, row.script),
+    projectId: row.projectId,
   }
 }
 
@@ -228,7 +156,7 @@ const invalidField = (path: string, message: string) => new AppError('VALIDATION
  * Story 10.2: brief / kịch bản kèm theo phải khớp request — `referenceAssetIds` đúng thứ tự `brief.references`, khung hình /
  * thời lượng như brief, kịch bản chỉ đi cùng brief. Trả kịch bản đã chuẩn hoá mốc giây.
  */
-function checkBriefInput(input: ParsedCreateVideoJobRequest): VideoScript | null {
+function checkBriefInput(input: ParsedCreateVideoJobPromptRequest): VideoScript | null {
   const { brief, script } = input
   if (!brief) {
     if (script) throw invalidField('brief', 'Kịch bản cần kèm brief')
@@ -243,10 +171,14 @@ function checkBriefInput(input: ParsedCreateVideoJobRequest): VideoScript | null
 }
 
 /**
- * "Tạo video". Chặn trước khi ghi: brief / kịch bản không khớp, sidecar / Cloudinary chưa cấu hình, ảnh tham khảo không
+ * "Tạo video" (`opts.projectId` = tạo từ dự án, Story 10.3). Chặn trước khi ghi: brief / kịch bản không khớp, sidecar / Cloudinary chưa cấu hình, ảnh tham khảo không
  * còn, sidecar không trả lời, chưa đăng nhập Muse, đã có `VIDEO_ACTIVE_JOBS_MAX` video đang chờ / đang tạo (`STUDIO_BUSY`).
  */
-export async function createVideoJob(deps: StudioDeps, input: ParsedCreateVideoJobRequest): Promise<VideoJobDto> {
+export async function createVideoJob(
+  deps: StudioDeps,
+  input: ParsedCreateVideoJobPromptRequest,
+  opts: { projectId?: string | undefined } = {},
+): Promise<VideoJobDto> {
   const script = checkBriefInput(input)
   if (!deps.studio.configured) throw studioFailure({ ok: false, kind: 'NOT_CONFIGURED' })
   if (!deps.media.configured) throw new AppError('MEDIA_NOT_CONFIGURED', 500, { message: 'CLOUDINARY_URL chưa đặt' })
@@ -281,6 +213,7 @@ export async function createVideoJob(deps: StudioDeps, input: ParsedCreateVideoJ
         referenceAssetIds: [...input.referenceAssetIds],
         brief: input.brief ?? null,
         script,
+        projectId: opts.projectId ?? null,
         createdAt: now,
       })
       .returning()

@@ -428,8 +428,35 @@
   summary: Cú pháp gọi ảnh tham khảo trong bản chat của Muse: prompt ghép dùng "Image 1 is the product…" (tiếng Anh tự nhiên); API chính thức dùng `@Image1`. Thử cả hai trên bản người dùng thường, nếu `@ImageN` giữ sản phẩm / nhân vật tốt hơn thì đổi khuôn trong `assembleMusePrompt`.
   evidence: `server/src/modules/ai/prompts/video.ts` `assembleMusePrompt`; research [1][2].
 - source_spec: `spec-10-2-xuong-video-nhieu-buoc.md`
-  summary: Review lượt 1 (thấp) — bấm "Dùng lại kịch bản" khi AI đang viết kịch bản / ghép prompt: `onSuccess` của lời gọi cũ ghi đè nháp vừa nạp. Sửa: `reuseScript` huỷ / `reset()` hai mutation (đưa `stop` lên) hoặc đổi `key` của trình hướng dẫn.
-  evidence: `web/src/screens/VideoStudio.tsx` `runScript` / `runPrompt` (`onSuccess` → `setDraft`) và `reuseScript`.
+  summary: (ĐÃ ĐÓNG ở Story 10.3) Review lượt 1 (thấp) — bấm "Dùng lại kịch bản" khi AI đang viết kịch bản / ghép prompt: `onSuccess` của lời gọi cũ ghi đè nháp vừa nạp. 10.3 bỏ trình hướng dẫn: "Dùng lại kịch bản" tạo dự án mới (`{fromJobId}`) rồi mở nó, AI chạy theo dự án trên server và ghi có kiểm `revision` (lệch → 409, kết quả AI bị bỏ).
+  evidence: `web/src/screens/VideoStudio.tsx` `doReuse`; `server/src/modules/studio/projects.ts` `writeRow` (`UPDATE … WHERE revision`).
 - source_spec: `spec-10-2-xuong-video-nhieu-buoc.md`
-  summary: Review lượt 1 (thấp) — ô giây trong bảng cảnh là `type=number` điều khiển, `''` thành `0`: xoá để gõ lại hiện "0", gõ "5" thành "05"; Firefox gõ "4." đọc thành `''`. Sửa: giữ chuỗi thô trong state cục bộ, chốt số khi blur.
-  evidence: `web/src/screens/VideoStudio.tsx` hàm `num` + ô `startSec` / `endSec` của bảng cảnh.
+  summary: (ĐÃ ĐÓNG ở Story 10.3) Review lượt 1 (thấp) — ô giây trong bảng cảnh là `type=number` điều khiển, `''` thành `0`. 10.3: ô giây giữ chuỗi người gõ tới khi rời ô; rỗng / sai giữ số cũ, chấp nhận dấu phẩy, làm tròn 0,1.
+  evidence: `web/src/screens/VideoProject.tsx` `SecondsInput`; `web/src/lib/studio-project.ts` `parseSecondsInput` (test ở `web/src/lib/studio.test.ts`).
+- source_spec: `spec-10-3-du-an-video-cot-truyen-kich-ban.md`
+  summary: Story 10.4 — Thư viện nhân vật + bộ ảnh sản phẩm: bảng + màn quản lý; AI tạo chân dung rồi 4 góc (khoảng 5 góc + đoạn mô tả cố định, dùng lại mọi video); tải ảnh thật có xác nhận đồng ý; bộ ảnh sản phẩm thật (trước, bên, cận nhãn — không để AI vẽ lại); gán vai `c1`/`c2`/`c3` của dự án → nhân vật trong thư viện. Bước 3 "Nhân vật" trên thanh 6 bước đang "Sắp có". Thay luôn cách gắn tạm ảnh `character` với `c1` trong `assembleMusePrompt`.
+  evidence: Kế hoạch `plan-xuong-video-quy-trinh-moi-2026-12-21.md` (bảng thứ tự, dòng 10.4); `web/src/lib/studio-project.ts` `PROJECT_BAR`; `server/src/modules/ai/prompts/video.ts` (dòng ảnh nhân vật gắn «tên» của `c1`).
+- source_spec: `spec-10-3-du-an-video-cot-truyen-kich-ban.md`
+  summary: Story 10.5 — Storyboard: ảnh khung đầu từng cảnh (nhân vật cầm sản phẩm, dùng ảnh nhân vật + sản phẩm đã khoá), duyệt / tạo lại từng khung. Phụ thuộc 10.3 + 10.4; chờ kết quả thử thật T1–T5 trước khi viết spec. Bước 4 trên thanh 6 bước đang "Sắp có".
+  evidence: Kế hoạch `plan-xuong-video-quy-trinh-moi-2026-12-21.md` dòng 10.5; `VIDEO_PROJECT_STEPS` đã có `storyboard` (`packages/shared/src/studio.ts`).
+- source_spec: `spec-10-3-du-an-video-cot-truyen-kich-ban.md`
+  summary: Story 10.6 — Video từng cảnh + ghép: prompt một cảnh (cảnh 4–8 giây, một người nói — kịch bản 10.3 đã theo luật này), job theo cảnh chạy lần lượt, ffmpeg trong sidecar để nối clip, tạo lại từng cảnh, danh sách kiểm tra dấu / khẩu hình từng cảnh. Đổi sidecar + thêm ffmpeg là việc "Ask First". Hiện bước 5 chỉ có "Tạo nhanh 1 lần" (ghi chú "Tạo từng cảnh rồi ghép sẽ có ở bản sau").
+  evidence: Kế hoạch dòng 10.6; `web/src/screens/VideoProject.tsx` `VideoTab`; `video-studio/video_studio/app.py` (chưa có ffmpeg).
+- source_spec: `spec-10-3-du-an-video-cot-truyen-kich-ban.md`
+  summary: Story 10.7 — Hậu kỳ (giai đoạn B cũ): phụ đề tiếng Việt từ lời kịch bản, giá / logo / lời kêu gọi, nhạc nền, nhãn "nội dung tạo bằng AI" bắt buộc. Dùng chung ffmpeg của 10.6. Bước 6 "Hoàn thiện" đang "Sắp có".
+  evidence: Kế hoạch dòng 10.7; mục "Giai đoạn B" ở trên (spec 10.2).
+- source_spec: `spec-10-3-du-an-video-cot-truyen-kich-ban.md`
+  summary: Story 10.8 — Lip-sync dự phòng: nếu Muse nói tiếng Việt kém (kết quả thử T1/T4), chọn nhà cung cấp TTS + lip-sync, thêm adapter, dùng giọng đã duyệt (`cast[].voice`) để lồng lại từng cảnh. Có thể lên trước 10.7.
+  evidence: Kế hoạch dòng 10.8; `VIDEO_VOICE_NOTE` "Muse nói tiếng Việt chưa được kiểm chứng".
+- source_spec: `spec-10-3-du-an-video-cot-truyen-kich-ban.md`
+  summary: Thử thật màn dự án trên trình duyệt (chủ shop, có khoá OpenAI + Muse): luồng brief → cốt truyện → góp ý → kịch bản → ghép prompt → Tạo nhanh; đóng tab mở lại; đổi brief thấy "Bước trước đã đổi"; Dùng lại kịch bản từ video 10.2 cũ; không tràn ở 1024px. Đã xem trên bản dev (1024px, AI khoá): tự viết brief → cốt truyện → kịch bản → prompt chạy; lưu tự động + tải lại còn nguyên; "Đổi số thành chữ"; "Bước trước đã đổi" + Giữ nguyên. Còn lại phần cần AI / Muse thật: AI viết + sửa theo góp ý, ghép prompt, Tạo nhanh, Dùng lại kịch bản từ video cũ.
+  evidence: `server/test/studio.test.ts` (mục "Dự án video"), `web/src/lib/studio.test.ts`; spec 10.3 mục Verification → Manual checks.
+- source_spec: `spec-10-3-du-an-video-cot-truyen-kich-ban.md`
+  summary: Review lượt 1 (thấp) — số đọc thành chữ làm lời dài hơn: server `spellNumbersVi` rồi `cutAtWord(…, 200)` có thể cắt mất đuôi lời (thường là câu kêu gọi); web "Đổi số thành chữ" có thể đẩy lời > 200 ký tự → lưu tự động 400 tới khi sửa ngắn. Nên: server kiểm độ dài trước khi cắt / báo; web chặn hoặc cảnh báo.
+  evidence: `server/src/modules/ai/prompts/video-script.ts` (bóc đầu ra); `web/src/lib/studio-project.ts` `spellScriptNumbers`.
+- source_spec: `spec-10-3-du-an-video-cot-truyen-kich-ban.md`
+  summary: Review lượt 1 (thấp) — cảnh báo "lời còn chữ số" chỉ bật khi `spellNumbersVi` đổi được lời, nên "1tr2", "24h", "x2" lọt không báo (lệch luật spec, đã ghi Implementation Notes). Cân nhắc hỗ trợ "tr" (triệu) / "h" (giờ) hoặc báo mọi chữ số trừ tên riêng.
+  evidence: `packages/shared/src/studio.ts` `scriptIssues`.
+- source_spec: `spec-10-3-du-an-video-cot-truyen-kich-ban.md`
+  summary: Review lượt 1 (thấp) — lưu tự động không lưu nốt khi đóng tab (`pagehide` / `beforeunload`) → mất vài trăm ms gõ cuối; lưu lỗi (429 / mạng) không tự thử lại tới lần sửa kế. Màn dự án chưa `key={id}` (đổi `:id` không reset editor — UI hiện chưa đi đường này). Lỗi duyệt hiện dưới thẻ, có thể khuất màn hình.
+  evidence: `web/src/lib/studio-project.ts` (hook editor); `web/src/screens/VideoProject.tsx`.

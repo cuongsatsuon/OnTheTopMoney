@@ -1,22 +1,28 @@
-// Xưởng video (Story 10.1 / 10.2, AD-25). Route dưới /api/v1 → guard auth (chỉ chủ shop).
+// Xưởng video (Story 10.1 / 10.2 / 10.3, AD-25). Route dưới /api/v1 → guard auth (chỉ chủ shop); route ghi được kiểm
+// Origin + rate-limit bởi auth plugin.
 // - `GET /api/v1/studio/status` → `StudioStatusResponse` (không ném khi sidecar không trả lời: `reachable=false`).
 // - `POST /api/v1/studio/muse/login {email}` · `/muse/confirm {otp}` · `/muse/logout` → `StudioStatusResponse`.
-// - `POST /api/v1/studio/script {brief}` → `{script}` · `POST /api/v1/studio/prompt {brief, script}` → `{prompt}` (AI, không
-//   lưu; cần `events`).
-// - `GET /api/v1/studio/jobs` → `{jobs}` · `POST /api/v1/studio/jobs` → 202 `VideoJobDto` (cần `jobs`) ·
-//   `DELETE /api/v1/studio/jobs/:id` → 204.
-// Không log email / OTP / brief / kịch bản / prompt (body không vào log request).
+// - Dự án video (Story 10.3): `GET /studio/projects` → `{projects}` · `POST /studio/projects` → 201 `VideoProjectDto` ·
+//   `GET|PATCH|DELETE /studio/projects/:id` · `POST /studio/projects/:id/{approve|keep|restore}` → DTO ·
+//   `POST /studio/projects/:id/{story|script|prompt}` (AI, cần `events`) → DTO.
+// - `GET /api/v1/studio/jobs` → `{jobs}` · `POST /api/v1/studio/jobs` (tự viết prompt / Tạo lại, hoặc `{projectId}`) → 202
+//   `VideoJobDto` (cần `jobs`) · `DELETE /api/v1/studio/jobs/:id` → 204.
+// Không log email / OTP / brief / cốt truyện / kịch bản / góp ý / prompt (body không vào log request).
 import {
-  CreateVideoJobRequest,
+  ApproveVideoProjectRequest,
+  CreateVideoProjectRequest,
+  KeepVideoProjectRequest,
   MuseConfirmRequest,
   MuseLoginRequest,
+  PatchVideoProjectRequest,
+  RestoreVersionRequest,
   StudioStatusResponse,
+  VideoAiRequest,
   VideoJobDto,
   VideoJobsResponse,
-  VideoPromptRequest,
-  VideoPromptResponse,
-  VideoScriptRequest,
-  VideoScriptResponse,
+  VideoProjectDto,
+  VideoProjectsResponse,
+  parseCreateVideoJobRequest,
 } from '@ottm/shared'
 import type { FastifyInstance } from 'fastify'
 import { z } from 'zod'
@@ -26,16 +32,26 @@ import type { Db } from '../platform/db/index.ts'
 import type { JobSender } from '../platform/jobs/index.ts'
 import type { Logger } from '../platform/log/index.ts'
 import {
+  approveVideoProject,
   confirmMuseLogin,
+  createProjectVideoJob,
   createVideoJob,
+  createVideoProject,
   deleteVideoJob,
+  deleteVideoProject,
   getStudioStatus,
+  getVideoProject,
+  keepVideoProject,
   listVideoJobs,
+  listVideoProjects,
   logoutMuse,
+  patchVideoProject,
+  restoreVideoProjectVersion,
   startMuseLogin,
-  writeVideoPrompt,
-  writeVideoScript,
-  type StudioPromptDeps,
+  writeProjectPrompt,
+  writeProjectScript,
+  writeProjectStory,
+  type ProjectAiDeps,
 } from '../modules/studio/index.ts'
 import { runAbortable } from './ai-request.ts'
 
@@ -45,8 +61,8 @@ export interface StudioRouteDeps {
   media: MediaStores
   /** Có thì mới đăng ký `POST /studio/jobs`. */
   jobs?: JobSender | undefined
-  /** Có (cần `events`) thì mới đăng ký `POST /studio/script` + `POST /studio/prompt`. */
-  ai?: StudioPromptDeps | undefined
+  /** Có (cần `events`) thì mới đăng ký `POST /studio/projects/:id/{story|script|prompt}`. */
+  ai?: ProjectAiDeps | undefined
   log?: Logger | undefined
   now?: (() => Date) | undefined
 }
@@ -55,6 +71,7 @@ const IdParams = z.object({ id: z.uuid() })
 
 export function registerStudio(app: FastifyInstance, deps: StudioRouteDeps): void {
   const now = () => deps.now?.() ?? new Date()
+  const projectDeps = { db: deps.db, now }
 
   app.get('/api/v1/studio/status', async (): Promise<StudioStatusResponse> => StudioStatusResponse.parse(await getStudioStatus(deps)))
 
@@ -70,25 +87,73 @@ export function registerStudio(app: FastifyInstance, deps: StudioRouteDeps): voi
 
   app.post('/api/v1/studio/muse/logout', async (): Promise<StudioStatusResponse> => StudioStatusResponse.parse(await logoutMuse(deps)))
 
+  /* ---------- Dự án video (Story 10.3) ---------- */
+
+  app.get('/api/v1/studio/projects', async (): Promise<VideoProjectsResponse> => VideoProjectsResponse.parse({ projects: await listVideoProjects(deps.db) }))
+
+  app.post('/api/v1/studio/projects', async (req, reply) => {
+    const input = CreateVideoProjectRequest.parse(req.body ?? {})
+    return reply.code(201).send(VideoProjectDto.parse(await createVideoProject(projectDeps, input)))
+  })
+
+  app.get('/api/v1/studio/projects/:id', async (req): Promise<VideoProjectDto> => {
+    const { id } = IdParams.parse(req.params)
+    return VideoProjectDto.parse(await getVideoProject(deps.db, id))
+  })
+
+  app.patch('/api/v1/studio/projects/:id', async (req): Promise<VideoProjectDto> => {
+    const { id } = IdParams.parse(req.params)
+    const input = PatchVideoProjectRequest.parse(req.body ?? {})
+    return VideoProjectDto.parse(await patchVideoProject(projectDeps, id, input))
+  })
+
+  app.post('/api/v1/studio/projects/:id/approve', async (req): Promise<VideoProjectDto> => {
+    const { id } = IdParams.parse(req.params)
+    const input = ApproveVideoProjectRequest.parse(req.body ?? {})
+    return VideoProjectDto.parse(await approveVideoProject(projectDeps, id, input))
+  })
+
+  app.post('/api/v1/studio/projects/:id/keep', async (req): Promise<VideoProjectDto> => {
+    const { id } = IdParams.parse(req.params)
+    const input = KeepVideoProjectRequest.parse(req.body ?? {})
+    return VideoProjectDto.parse(await keepVideoProject(projectDeps, id, input))
+  })
+
+  app.post('/api/v1/studio/projects/:id/restore', async (req): Promise<VideoProjectDto> => {
+    const { id } = IdParams.parse(req.params)
+    const input = RestoreVersionRequest.parse(req.body ?? {})
+    return VideoProjectDto.parse(await restoreVideoProjectVersion(projectDeps, id, input))
+  })
+
   if (deps.ai) {
-    const ai = deps.ai
-    app.post('/api/v1/studio/script', async (req, reply): Promise<VideoScriptResponse | undefined> => {
-      const input = VideoScriptRequest.parse(req.body ?? {})
-      return runAbortable(reply, async (signal) => VideoScriptResponse.parse(await writeVideoScript(ai, input, signal)))
-    })
-    app.post('/api/v1/studio/prompt', async (req, reply): Promise<VideoPromptResponse | undefined> => {
-      const input = VideoPromptRequest.parse(req.body ?? {})
-      return runAbortable(reply, async (signal) => VideoPromptResponse.parse(await writeVideoPrompt(ai, input, signal)))
-    })
+    const ai = { ...deps.ai, now }
+    const aiRoute = (path: 'story' | 'script' | 'prompt', write: typeof writeProjectStory) =>
+      app.post(`/api/v1/studio/projects/:id/${path}`, async (req, reply): Promise<VideoProjectDto | undefined> => {
+        const { id } = IdParams.parse(req.params)
+        const input = VideoAiRequest.parse(req.body ?? {})
+        return runAbortable(reply, async (signal) => VideoProjectDto.parse(await write(ai, id, input, signal)))
+      })
+    aiRoute('story', writeProjectStory)
+    aiRoute('script', writeProjectScript)
+    aiRoute('prompt', writeProjectPrompt)
   }
+
+  app.delete('/api/v1/studio/projects/:id', async (req, reply) => {
+    const { id } = IdParams.parse(req.params)
+    await deleteVideoProject(deps.db, id)
+    return reply.code(204).send()
+  })
+
+  /* ---------- Video ---------- */
 
   app.get('/api/v1/studio/jobs', async (): Promise<VideoJobsResponse> => VideoJobsResponse.parse({ jobs: await listVideoJobs(deps.db, now()) }))
 
   if (deps.jobs) {
     const jobs = deps.jobs
     app.post('/api/v1/studio/jobs', async (req, reply) => {
-      const input = CreateVideoJobRequest.parse(req.body ?? {})
-      const job = await createVideoJob({ db: deps.db, studio: deps.studio, media: deps.media, jobs, log: deps.log, now }, input)
+      const input = parseCreateVideoJobRequest(req.body ?? {})
+      const jobDeps = { db: deps.db, studio: deps.studio, media: deps.media, jobs, log: deps.log, now }
+      const job = 'projectId' in input ? await createProjectVideoJob(jobDeps, input.projectId) : await createVideoJob(jobDeps, input)
       return reply.code(202).send(VideoJobDto.parse(job))
     })
   }

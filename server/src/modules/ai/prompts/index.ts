@@ -81,7 +81,8 @@ export {
   type ImagePromptInput,
   type ReferenceImagePromptInput,
 } from './image.ts'
-// Story 10.1 / 10.2: Xưởng video — kịch bản (`studio_script`), dịch cảnh + ghép prompt Muse (`studio_prompt`), prompt gửi Muse.
+// Story 10.1 / 10.2 / 10.3: Xưởng video — cốt truyện (`studio_story`), kịch bản (`studio_script`), dịch cảnh + ghép prompt
+// Muse (`studio_prompt`), prompt gửi Muse.
 export {
   VIDEO_NO_MUSIC,
   VIDEO_NO_SPEECH,
@@ -104,6 +105,7 @@ export {
   type VideoScenesOutput,
 } from './video.ts'
 export {
+  VIDEO_REVISE_RULE,
   VIDEO_SCRIPT_MAX_OUTPUT_TOKENS,
   buildVideoScriptPrompt,
   parseVideoScriptOutput,
@@ -112,3 +114,12 @@ export {
   videoScriptOutputSchema,
   type VideoScriptContext,
 } from './video-script.ts'
+export {
+  VIDEO_STORY_MAX_OUTPUT_TOKENS,
+  buildVideoStoryPrompt,
+  parseVideoStoryOutput,
+  videoStoryInput,
+  videoStoryInstructions,
+  videoStoryOutputSchema,
+  type VideoStoryContext,
+} from './video-story.ts'

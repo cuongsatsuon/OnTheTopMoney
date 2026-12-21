@@ -2,7 +2,7 @@
 title: 'Story 10.3 — Dự án video: lưu trên server, cốt truyện + dàn vai, kịch bản nhiều vòng góp ý (cảnh 4–8 giây, mỗi cảnh một người nói, số viết bằng chữ)'
 type: 'feature'
 created: '2026-12-21'
-status: 'approved'
+status: 'done'
 route: 'dispatch'
 baseline_commit: 'e21b6ae'
 context:
@@ -322,12 +322,12 @@ context:
 ## Tasks & Acceptance
 
 **Execution:**
-- [ ] Shared: hợp đồng, normalize, `scriptIssues`, `spellNumbersVi`, `stepFingerprint`, `studio_story`.
-- [ ] AI: lệnh story mới, lệnh script mới, chế độ sửa theo góp ý, ghép prompt có vai, test.
-- [ ] Server: migration, bảng, route dự án, job theo dự án, bỏ hai route stateless, test.
-- [ ] Web: danh sách dự án, màn dự án (thanh 6 bước, Brief / Kịch bản / Video, lưu tự động, góp ý, phiên bản, stale), thư viện (Mở dự án / Dùng lại kịch bản), bỏ `sessionStorage`, test helper.
-- [ ] `deferred-work.md`: đóng hai mục thấp của 10.2 (Dùng lại khi AI đang chạy, ô giây `''` → 0) nếu đã xử lý; ghi lại việc của 10.4–10.8 theo kế hoạch.
-- [ ] `sprint-status.yaml`: `10-3-dự-án-video-cốt-truyện-kịch-bản` → done.
+- [x] Shared: hợp đồng, normalize, `scriptIssues`, `spellNumbersVi`, `stepFingerprint`, `studio_story`.
+- [x] AI: lệnh story mới, lệnh script mới, chế độ sửa theo góp ý, ghép prompt có vai, test.
+- [x] Server: migration, bảng, route dự án, job theo dự án, bỏ hai route stateless, test.
+- [x] Web: danh sách dự án, màn dự án (thanh 6 bước, Brief / Kịch bản / Video, lưu tự động, góp ý, phiên bản, stale), thư viện (Mở dự án / Dùng lại kịch bản), bỏ `sessionStorage`, test helper.
+- [x] `deferred-work.md`: đóng hai mục thấp của 10.2 (Dùng lại khi AI đang chạy, ô giây `''` → 0) nếu đã xử lý; ghi lại việc của 10.4–10.8 theo kế hoạch.
+- [x] `sprint-status.yaml`: `10-3-dự-án-video-cốt-truyện-kịch-bản` → done.
 
 **Acceptance Criteria:**
 - Given dự án mới, when điền brief → Duyệt & viết cốt truyện → góp ý một lần → Duyệt cốt truyện & viết kịch bản, then kịch bản có cảnh 4–8 giây liền tới thời lượng, mỗi cảnh tối đa một người nói, lời không còn chữ số. Đóng tab rồi mở lại vẫn còn nguyên, kể cả 2 phiên bản cốt truyện.
@@ -357,3 +357,40 @@ context:
 - Đóng tab, mở dự án lại.
 - Đổi brief để thấy cảnh báo "Bước trước đã đổi".
 - Dùng lại kịch bản từ một video 10.2 cũ.
+
+## Implementation Notes
+
+**Kết quả:**
+- `npm run db:generate -w server` → đúng một migration `server/drizzle/0050_wild_mariko_yashida.sql` (+ `meta/0050_snapshot.json`): bảng `video_projects` + index `updated_at`, `video_jobs.project_id` + FK `on delete set null` + index, check `ai_usage_feature_check` thêm `studio_story`.
+- `npm run check` → thoát 0. Server 86 file / 1775 test, web 26 file / 385 test; depcruise không vi phạm; lint chỉ còn cảnh báo cũ (`ui.tsx`, `BrandProfileForm.tsx`, `PageDetail.tsx`).
+
+**Quyết định không có sẵn trong spec:**
+- Schema nháp (`*Draft`) không cắt khoảng trắng (lưu giữa lúc gõ không ăn mất dấu cách); bản chặt cắt lúc duyệt và lưu lại bản đã chuẩn hoá. `VIDEO_BRIEF_DRAFT_DEFAULT` đặt ở shared, dùng chung server (dự án mới) và web.
+- `VideoProjectDto` thêm `references: {assetId, url | null}[]` (theo thứ tự `brief.references`) để màn dự án hiện ảnh tham khảo đã lưu; `url null` = ảnh đã bị xoá.
+- `parseCreateVideoJobRequest(body)` chọn biến thể theo khoá `projectId` để lỗi zod chỉ ra đúng biến thể; gửi `projectId` kèm trường của biến thể cũ → 400.
+- `spellNumbersVi`: số dính chữ (`B5`, `24h`) và số ≥ một nghìn tỷ giữ nguyên; số có số 0 đứng đầu (số điện thoại) đọc từng chữ số; "mốt" / "tư" chỉ dùng khi hàng chục ≥ 2. Cảnh báo "lời còn chữ số" của `scriptIssues` chỉ bật khi `spellNumbersVi` đổi được lời (tên riêng như "Serum B5" không bị báo).
+- Duyệt kịch bản chuẩn hoá bản nháp trước khi kiểm chặt (`normalizeScript`, thiếu phương án mở đầu thì lấy cảnh 1, người nói vào `onScreen`). `PATCH` kịch bản cũng thêm người nói vào `onScreen`.
+- Phiên bản: bản hiện tại chưa có trong lịch sử (sửa tay) được lưu thành bản `manual` trước khi ghi bản AI; bản trùng nội dung bản mới nhất thì không thêm. "Dùng bản này" giữ `based_on` của bước. "Giữ nguyên" không tự duyệt lại.
+- `fromJobId`: cốt truyện dựng tay (tiêu đề kịch bản, ý chính / nhịp = ý tưởng brief, một vai `c1` "Nhân vật" khi brief có gợi ý nhân vật); người nói `c1` chỉ gán khi dàn vai không rỗng và video là hai người nói. Job không còn → 400 path `fromJobId` "Video không còn"; job không có brief / kịch bản → 400 "Video này không có kịch bản để dùng lại".
+- `POST /studio/jobs {projectId}`: dự án không còn → 404; chưa duyệt kịch bản / chưa có prompt / prompt "đã đổi" → 400 path `projectId`.
+- `brief.pageIds` (Phạm vi trang lúc bấm "Dự án mới") lưu trong brief của dự án để lấy hồ sơ thương hiệu chung khi gọi AI.
+- Web: AI của dự án đang chạy → mọi ô của dự án chỉ đọc (không riêng bước đó), vì kết quả AI thay cả bản đang sửa; lưu tự động khác `revision` sẽ làm AI 409. Mọi thao tác (duyệt, Giữ nguyên, AI, Dùng bản này, Tạo nhanh) lưu nốt phần đang chờ trước. Dự án được cache `staleTime: Infinity` (không tự tải lại khi quay lại tab; đổi ở nơi khác thì lộ ra bằng 409).
+- Web: thẻ video tách ra `web/src/components/VideoJobCard.tsx` để dùng ở Thư viện và màn dự án. Danh sách dự án có nút xoá (hỏi xác nhận). "Duyệt & viết cốt truyện" chỉ gọi AI khi chưa có cốt truyện (có rồi thì nút là "Duyệt brief"); tương tự "Duyệt cốt truyện & viết kịch bản".
+- Lúc build chưa chạy UI trên trình duyệt; phần xem trên bản dev ghi ở Spec Change Log.
+
+## Spec Change Log
+
+### Lượt 1 (review gọn + xem trên bản dev)
+
+| Phát hiện | Mức | Xử lý |
+|-----------|-----|-------|
+| AI bị khoá (chưa có khoá OpenAI / hết hạn mức) thì nút "Duyệt & viết cốt truyện" / "Duyệt cốt truyện & viết kịch bản" bị mờ → không duyệt được, kẹt ở bước 1, không tới được nút "Tự viết" (tìm ra khi xem bản dev) | trung bình | **Sửa** — `VideoProject.tsx`: AI khoá thì nút thành "Duyệt brief" / "Duyệt cốt truyện", chỉ duyệt, không gọi AI |
+| Băng "Bước trước đã đổi" của kịch bản / prompt ghi "cốt truyện đã đổi" / "kịch bản đã đổi" cả khi chỉ đổi brief | thấp | **Sửa** — câu thành "brief hoặc cốt truyện…" / "brief, cốt truyện hoặc kịch bản…" |
+| `countSyllables` đếm "mi-li-lít" / "ki-lô-gam" là 1 tiếng → báo thiếu khi lời quá dài sau "Đổi số thành chữ" | thấp | **Sửa** — tách cả gạch nối |
+| Bấm đúp Duyệt / nút AI gửi 2 yêu cầu (2 lượt AI, một cái 409 → báo nhầm "Dự án vừa đổi ở nơi khác") | thấp | **Sửa** — `studio-project.ts` `run`: bỏ qua khi thao tác trước chưa xong |
+| Lời dài quá 200 ký tự sau khi đọc số thành chữ; chữ số dạng "1tr2" / "24h" không báo; không lưu nốt khi đóng tab; chưa `key={id}`; lỗi duyệt dưới thẻ | thấp | Để sau (`deferred-work.md`) |
+| Route owner-auth + rate-limit, kiểm `revision` + `UPDATE … WHERE revision`, duyệt / stale / Giữ nguyên, phiên bản ≤ 10, job `{projectId}`, migration, job 10.2 cũ vẫn parse + Tạo lại, «» chống chèn lệnh, không log, `spellNumbersVi` (các ví dụ spec + "1.500,5", "0,05", "10.000 VNĐ", "2024"), lưu tự động / 409 / ô giây | — | Đã kiểm, không có lỗi |
+
+Xem trên bản dev (khung 1024px, AI khoá vì bản dev không có khoá OpenAI): tạo dự án → brief → lưu tự động, tải lại vẫn còn → Duyệt brief → Tự viết cốt truyện (1 vai) → duyệt → Tự viết kịch bản → "Đổi số thành chữ" ("199k, 20%, 105 ml" → "một trăm chín mươi chín nghìn, hai mươi phần trăm, một trăm linh năm mi-li-lít") → duyệt thiếu tiêu đề báo "Nhập tiêu đề" → duyệt → bước 5 → đổi ưu đãi ở brief, duyệt lại → cốt truyện và kịch bản hiện "Bước trước đã đổi", nút duyệt khoá → Giữ nguyên chạy. Chưa thử phần cần AI / Muse thật.
+
+Kiểm sau sửa: `npm run check` thoát 0 (depcruise sạch 265 module; server 86 tệp / 1775 test; web 26 tệp / 385 test; lint chỉ còn cảnh báo cũ).

@@ -1,86 +1,143 @@
-// Story 10.1 / 10.2 phía web: phần thuần của Xưởng video — polling thư viện, URL tải về, nhãn, lỗi prompt, body gửi
-// server (kịch bản / ghép prompt / tạo / tạo lại), sửa kịch bản (chọn mở đầu, thêm / xoá cảnh, đếm âm tiết), nháp
-// `sessionStorage`, dựng nháp từ video cũ, trạng thái thẻ Tài khoản Muse.
+// Story 10.1 / 10.2 / 10.3 phía web: phần thuần của Xưởng video — polling thư viện, URL tải về, nhãn, lỗi prompt, body
+// gửi server (tự viết prompt / tạo lại), tên dự án của video, xoá nháp `sessionStorage` 10.2, trạng thái thẻ Muse; màn dự án
+// (studio-project.ts): dấu từng bước + mở bước, body lưu tự động, câu lỗi, ảnh brief, cốt truyện / dàn vai (xoá vai đổi
+// khoá trong kịch bản), bảng cảnh (mở đầu, người nói, trong cảnh, thêm / xoá cảnh, âm tiết từng cảnh), ô giây.
 import {
   CreateVideoJobRequest,
+  PatchVideoProjectRequest,
+  VIDEO_BRIEF_DRAFT_DEFAULT,
+  VIDEO_CAST_MAX,
   VIDEO_PROMPT_MAX,
   VIDEO_REFERENCE_MAX,
   VIDEO_SCENES_MAX,
-  VideoPromptRequest,
-  VideoScriptRequest,
+  VIDEO_STORY_BEATS_MAX,
   type VideoJobDto,
-  type VideoScript,
+  type VideoProjectDto,
+  type VideoSceneDraft,
+  type VideoScriptDraft,
+  type VideoStoryDraft,
 } from '@ottm/shared'
 import { describe, expect, it } from 'vitest'
+import { ApiError } from './api'
 import {
-  EMPTY_DRAFT,
-  STUDIO_DRAFT_KEY,
+  EMPTY_MANUAL,
+  STUDIO_LEGACY_DRAFT_KEY,
   STUDIO_POLL_MS,
-  addRef,
-  addSceneAfter,
-  briefIssue,
+  addManualRef,
   canAddReference,
   canReuseScript,
-  createJobBody,
-  draftFromJob,
+  clearLegacyDraft,
   formatBytes,
-  hookPick,
   jobMeta,
+  jobProjectName,
   jobsPollInterval,
-  loadDraft,
+  manualJobBody,
   museCardState,
-  promptBody,
+  projectPath,
   promptIssue,
   recreateJobBody,
-  removeScene,
-  saveDraft,
-  scriptBody,
-  scriptIssue,
-  selectedHook,
-  promptFingerprint,
-  promptStale,
-  setRefRole,
-  speechCount,
-  updateScene,
   videoDownloadUrl,
   videoFileName,
-  type StudioDraft,
 } from './studio'
+import {
+  addBeat,
+  addBriefRef,
+  addCast,
+  addSceneAfter,
+  canOpenTab,
+  castLabel,
+  editOf,
+  emptyScript,
+  emptyStory,
+  errorLines,
+  hookPick,
+  initialTab,
+  parseSecondsInput,
+  patchBody,
+  removeBeat,
+  removeBriefRef,
+  removeCast,
+  removeScene,
+  sceneSpeech,
+  selectedHook,
+  setBriefRefRole,
+  setSceneSpeaker,
+  speakerOptions,
+  stepMarks,
+  toggleOnScreen,
+  updateBeat,
+  updateCast,
+  updateScene,
+} from './studio-project'
 
 const URL_ = 'https://res.cloudinary.com/demo/video/upload/v17/ottm/public/0190.mp4'
-const PAGE = '0190a0a0-0000-7000-8000-000000000001'
 const REF = '0190a0a0-0000-7000-8000-000000000002'
 const REF2 = '0190a0a0-0000-7000-8000-000000000003'
+const REF3 = '0190a0a0-0000-7000-8000-000000000004'
+const PROJECT = '0190a0a0-0000-7000-8000-0000000000bb'
 const IMG = 'https://res.cloudinary.com/demo/image/upload/a.jpg'
 
-const SCRIPT: VideoScript = {
+const S = (startSec: number, endSec: number, shot: string, line = '', speaker: VideoSceneDraft['speaker'] = '', onScreen: VideoSceneDraft['onScreen'] = []): VideoSceneDraft => ({
+  startSec,
+  endSec,
+  shot,
+  line,
+  speaker,
+  onScreen,
+})
+const SCRIPT: VideoScriptDraft = {
   title: 'Serum cứu da khô',
-  hookOptions: [
-    { startSec: 0, endSec: 3, shot: 'Hỏi', line: 'Da khô hả?' },
-    { startSec: 0, endSec: 3, shot: 'Kết quả', line: 'Mịn liền nè' },
-  ],
-  scenes: [
-    { startSec: 0, endSec: 3, shot: 'Hỏi', line: 'Da khô hả?' },
-    { startSec: 3, endSec: 8, shot: 'Giới thiệu', line: 'Serum B5 nè' },
-    { startSec: 8, endSec: 15, shot: 'Kêu gọi', line: 'Nhắn shop nha' },
+  hookOptions: [S(0, 5, 'Hỏi', 'Da khô hả?', 'c1', ['c1']), S(0, 5, 'Kết quả', 'Mịn liền nè', 'c2', ['c2'])],
+  scenes: [S(0, 5, 'Hỏi', 'Da khô hả?', 'c1', ['c1']), S(5, 10, 'Giới thiệu', 'Serum B5 nè', 'c2', ['c1', 'c2']), S(10, 15, 'Kêu gọi', 'Nhắn shop nha', 'c3', ['c3'])],
+}
+const STORY: VideoStoryDraft = {
+  title: 'Serum cứu da khô',
+  logline: 'Lan da khô, thử serum',
+  beats: ['Mở', 'Giữa'],
+  cast: [
+    { key: 'c1', name: 'Lan', role: 'khách', look: 'Cô gái 25 tuổi', voice: '' },
+    { key: 'c2', name: 'Minh', role: 'bạn', look: 'Nam 27 tuổi', voice: '' },
+    { key: 'c3', name: '', role: '', look: 'Chủ shop', voice: '' },
   ],
 }
-const DRAFT: StudioDraft = {
-  ...EMPTY_DRAFT,
-  productName: ' Serum B5 ',
-  idea: '  Serum buổi sáng ',
-  refs: [
-    { assetId: REF, url: IMG, role: 'product' },
-    { assetId: REF2, url: IMG, role: 'character' },
+const JOB = {
+  id: '0190a0a0-0000-7000-8000-0000000000aa',
+  idea: 'Serum buổi sáng',
+  prompt: 'Prompt cũ dài đủ',
+  aspect: '9:16',
+  durationSec: 15,
+  referenceCount: 2,
+  references: [
+    { assetId: REF, url: IMG },
+    { assetId: REF2, url: null },
   ],
-  script: SCRIPT,
-  prompt: ' 0.0–3.0 s: A close-up ',
-}
+  status: 'done',
+  errorCode: null,
+  videos: [],
+  createdAt: '2026-12-20T03:00:00.000Z',
+  startedAt: null,
+  finishedAt: null,
+  brief: {
+    ...VIDEO_BRIEF_DRAFT_DEFAULT,
+    productName: 'Serum B5',
+    idea: 'Serum buổi sáng',
+    references: [
+      { assetId: REF, role: 'product' },
+      { assetId: REF2, role: 'character' },
+    ],
+  },
+  script: { title: 'Cũ', hookOptions: [S(0, 15, 'a')], scenes: [S(0, 15, 'a')] },
+  projectId: null,
+} as VideoJobDto
 
-function memoryStorage() {
-  const map = new Map<string, string>()
-  return { getItem: (k: string) => map.get(k) ?? null, setItem: (k: string, v: string) => void map.set(k, v), map }
-}
+const state = (patch: Partial<Pick<VideoProjectDto, 'approved' | 'stale' | 'story' | 'script' | 'prompt'>> = {}) => ({
+  approved: { brief: false, story: false, script: false },
+  stale: { story: false, script: false, prompt: false },
+  story: null,
+  script: null,
+  prompt: null,
+  ...patch,
+})
 
 describe('lib/studio', () => {
   it('hỏi lại thư viện chỉ khi còn video đang chờ / đang tạo', () => {
@@ -116,140 +173,49 @@ describe('lib/studio', () => {
     expect(canAddReference(VIDEO_REFERENCE_MAX)).toBe(false)
   })
 
-  it('brief / body kịch bản / ghép prompt / tạo video khớp schema server; ảnh theo đúng thứ tự brief', () => {
-    expect(briefIssue(EMPTY_DRAFT)).toMatch(/tên sản phẩm/)
-    expect(briefIssue({ productName: 'x', idea: ' ' })).toMatch(/ý tưởng/)
-    expect(briefIssue(DRAFT)).toBeNull()
-    const script = scriptBody(DRAFT, [PAGE])
-    expect(script.brief).toMatchObject({ productName: 'Serum B5', idea: 'Serum buổi sáng', pageIds: [PAGE], references: [{ assetId: REF, role: 'product' }, { assetId: REF2, role: 'character' }] })
-    expect(VideoScriptRequest.safeParse(script).success).toBe(true)
-    expect(scriptBody(DRAFT, []).brief).not.toHaveProperty('pageIds')
-    const prompt = promptBody({ ...DRAFT, script: SCRIPT }, [])
-    expect(VideoPromptRequest.safeParse(prompt).success).toBe(true)
-    const body = createJobBody(DRAFT, [PAGE])
-    expect(body).toMatchObject({ idea: 'Serum buổi sáng', prompt: '0.0–3.0 s: A close-up', aspect: '9:16', durationSec: 15, referenceAssetIds: [REF, REF2], script: SCRIPT })
-    expect(body.brief?.references?.map((r) => r.assetId)).toEqual(body.referenceAssetIds)
+  it('Tự viết prompt: body biến thể cũ (không brief / kịch bản), ảnh không trùng + trần', () => {
+    let refs = addManualRef([], { id: REF, url: IMG })
+    refs = addManualRef(refs, { id: REF, url: IMG })
+    expect(refs).toEqual([{ assetId: REF, url: IMG }])
+    const body = manualJobBody({ ...EMPTY_MANUAL, prompt: '  A slow orbit shot ', refs })
+    expect(body).toEqual({ prompt: 'A slow orbit shot', aspect: '9:16', durationSec: 15, referenceAssetIds: [REF] })
     expect(CreateVideoJobRequest.safeParse(body).success).toBe(true)
-    // Tự viết prompt: như 10.1, không brief / kịch bản; ý tưởng trống bỏ khoá.
-    const manual = createJobBody({ ...DRAFT, manual: true, idea: '  ' }, [PAGE])
-    expect(manual).toEqual({ prompt: '0.0–3.0 s: A close-up', aspect: '9:16', durationSec: 15, referenceAssetIds: [REF, REF2] })
-    expect(CreateVideoJobRequest.safeParse(manual).success).toBe(true)
+    const full = Array.from({ length: VIDEO_REFERENCE_MAX }, (_, i) => ({ assetId: `${i}`, url: IMG }))
+    expect(addManualRef(full, { id: 'x', url: IMG })).toHaveLength(VIDEO_REFERENCE_MAX)
   })
 
-  it('ảnh tham khảo: mặc định sản phẩm, không trùng, trần; chỉ một ảnh nhân vật', () => {
-    let refs = addRef([], { id: REF, url: IMG })
-    expect(refs).toEqual([{ assetId: REF, url: IMG, role: 'product' }])
-    expect(addRef(refs, { id: REF, url: IMG })).toHaveLength(1)
-    refs = addRef(refs, { id: REF2, url: IMG })
-    refs = setRefRole(refs, 0, 'character')
-    expect(refs.map((r) => r.role)).toEqual(['character', 'product'])
-    refs = setRefRole(refs, 1, 'character')
-    expect(refs.map((r) => r.role)).toEqual(['product', 'character'])
-    const full = Array.from({ length: VIDEO_REFERENCE_MAX }, (_, i) => ({ assetId: `0190a0a0-0000-7000-8000-00000000001${i}`, url: IMG, role: 'product' as const }))
-    expect(addRef(full, { id: REF, url: IMG })).toHaveLength(VIDEO_REFERENCE_MAX)
-  })
-
-  it('sửa kịch bản: chọn mở đầu giữ mốc giây; thêm cảnh chia đôi; xoá cảnh chia lại thời gian; lỗi mốc lệch', () => {
-    expect(selectedHook(SCRIPT)).toBe(0)
-    const picked = hookPick(SCRIPT, 1)
-    expect(picked.scenes[0]).toEqual({ startSec: 0, endSec: 3, shot: 'Kết quả', line: 'Mịn liền nè' })
-    expect(selectedHook(picked)).toBe(1)
-    expect(selectedHook(updateScene(picked, 0, { line: 'khác' }))).toBe(-1)
-    const added = addSceneAfter(SCRIPT, 1)
-    expect(added.scenes.map((s) => [s.startSec, s.endSec, s.shot])).toEqual([
-      [0, 3, 'Hỏi'],
-      [3, 5.5, 'Giới thiệu'],
-      [5.5, 8, ''],
-      [8, 15, 'Kêu gọi'],
-    ])
-    expect(scriptIssue(added, 15)).toMatch(/mô tả cảnh/i)
-    const full = { ...SCRIPT, scenes: Array.from({ length: VIDEO_SCENES_MAX }, (_, i) => ({ startSec: i, endSec: i + 1, shot: 'x', line: '' })) }
-    expect(addSceneAfter(full, 0)).toBe(full)
-    const removed = removeScene(SCRIPT, 1, 15)
-    expect(removed.scenes.map((s) => [s.startSec, s.endSec])).toEqual([
-      [0, 4.5],
-      [4.5, 15],
-    ])
-    expect(removeScene({ ...SCRIPT, scenes: SCRIPT.scenes.slice(0, 1) }, 0, 15).scenes).toHaveLength(1)
-    expect(scriptIssue(SCRIPT, 15)).toBeNull()
-    expect(scriptIssue(SCRIPT, 30)).toMatch(/Chia lại thời gian/)
-    expect(scriptIssue(updateScene(SCRIPT, 1, { startSec: 4 }), 15)).toMatch(/nối liền/)
-    expect(scriptIssue(null, 15)).toMatch(/Chưa có/)
-  })
-
-  it('cảnh ngắn hơn 1,5 giây → báo (server sẽ gộp), không để kịch bản đổi ngầm', () => {
-    const short = { ...SCRIPT, scenes: [SCRIPT.scenes[0]!, { ...SCRIPT.scenes[1]!, endSec: 4 }, { ...SCRIPT.scenes[2]!, startSec: 4 }] }
-    expect(scriptIssue(short, 15)).toMatch(/Cảnh 2 ngắn hơn 1.5 giây/)
-  })
-
-  it('prompt cũ: đổi kịch bản / ảnh / giọng sau khi ghép → promptStale; ghép lại hoặc tự viết → không', () => {
-    const fresh: StudioDraft = { ...DRAFT, promptSource: promptFingerprint(DRAFT) }
-    expect(promptStale(fresh)).toBe(false)
-    expect(promptStale(DRAFT)).toBe(true) // nháp cũ chưa có dấu vân tay
-    expect(promptStale({ ...fresh, script: updateScene(SCRIPT, 1, { line: 'Lời mới' }) })).toBe(true)
-    expect(promptStale({ ...fresh, refs: fresh.refs.slice(0, 1) })).toBe(true)
-    expect(promptStale({ ...fresh, voice: 'none' })).toBe(true)
-    expect(promptStale({ ...fresh, prompt: 'sửa tay prompt' })).toBe(false)
-    expect(promptStale({ ...fresh, manual: true, script: null })).toBe(false)
-  })
-
-  it('bộ đếm lời: X / Y âm tiết, vượt thì báo', () => {
-    expect(speechCount(SCRIPT, 15)).toEqual({ used: 9, budget: 67, over: false })
-    const long = updateScene(SCRIPT, 2, { line: 'nha '.repeat(70) })
-    expect(speechCount(long, 15).over).toBe(true)
-  })
-
-  it('nháp sessionStorage: lưu / nạp lại; JSON hỏng, sai shape, lỗi bộ nhớ → null / bỏ qua', () => {
-    const store = memoryStorage()
-    expect(loadDraft(store)).toBeNull()
-    const editing = { ...DRAFT, step: 2 as const, script: addSceneAfter(SCRIPT, 0) }
-    saveDraft(store, editing)
-    expect(loadDraft(store)).toEqual(editing)
-    saveDraft(store, { ...DRAFT, step: 2, script: null })
-    expect(loadDraft(store)?.step).toBe(1)
-    store.map.set(STUDIO_DRAFT_KEY, '{hỏng')
-    expect(loadDraft(store)).toBeNull()
-    store.map.set(STUDIO_DRAFT_KEY, JSON.stringify({ ...DRAFT, format: 'tiktok' }))
-    expect(loadDraft(store)).toBeNull()
-    store.map.set(STUDIO_DRAFT_KEY, JSON.stringify({ ...DRAFT, refs: [{ assetId: REF }] }))
-    expect(loadDraft(store)).toBeNull()
-    expect(loadDraft({ getItem: () => { throw new Error('private') } })).toBeNull()
-    expect(() => saveDraft({ setItem: () => { throw new Error('quota') } }, DRAFT)).not.toThrow()
-  })
-
-  it('Tạo lại / Dùng lại kịch bản từ video cũ; ảnh đã xoá bỏ khỏi brief', () => {
-    const brief = scriptBody(DRAFT, []).brief
-    const job = {
-      id: '0190a0a0-0000-7000-8000-0000000000aa',
+  it('Tạo lại giữ như 10.2; Dùng lại kịch bản chỉ cho video cũ có brief + kịch bản; tên dự án của video', () => {
+    const again = recreateJobBody(JOB)
+    expect(again).toMatchObject({ idea: 'Serum buổi sáng', prompt: 'Prompt cũ dài đủ', referenceAssetIds: [REF, REF2], script: JOB.script })
+    expect(CreateVideoJobRequest.safeParse(again).success).toBe(true)
+    expect(canReuseScript(JOB)).toBe(true)
+    expect(canReuseScript({ ...JOB, script: null })).toBe(false)
+    expect(canReuseScript({ ...JOB, projectId: PROJECT })).toBe(false)
+    expect(recreateJobBody({ ...JOB, brief: null, script: null })).toEqual({
       idea: 'Serum buổi sáng',
       prompt: 'Prompt cũ dài đủ',
       aspect: '9:16',
       durationSec: 15,
-      referenceCount: 2,
-      references: [
-        { assetId: REF, url: IMG },
-        { assetId: REF2, url: null },
-      ],
-      status: 'done',
-      errorCode: null,
-      videos: [],
-      createdAt: '2026-12-20T03:00:00.000Z',
-      startedAt: null,
-      finishedAt: null,
-      brief: { ...brief, benefits: '', offer: '', character: '', music: true, references: brief.references ?? [] },
-      script: SCRIPT,
-    } as VideoJobDto
-    const again = recreateJobBody(job)
-    expect(again).toMatchObject({ idea: 'Serum buổi sáng', prompt: 'Prompt cũ dài đủ', referenceAssetIds: [REF, REF2], script: SCRIPT })
-    expect(CreateVideoJobRequest.safeParse(again).success).toBe(true)
-    expect(canReuseScript(job)).toBe(true)
-    const loaded = draftFromJob(job)!
-    expect(loaded.dropped).toBe(1)
-    expect(loaded.draft).toMatchObject({ step: 2, manual: false, productName: 'Serum B5', script: SCRIPT, prompt: '', refs: [{ assetId: REF, url: IMG, role: 'product' }] })
-    const plain = { ...job, brief: null, script: null }
-    expect(canReuseScript(plain)).toBe(false)
-    expect(draftFromJob(plain)).toBeNull()
-    expect(recreateJobBody(plain)).toEqual({ idea: 'Serum buổi sáng', prompt: 'Prompt cũ dài đủ', aspect: '9:16', durationSec: 15, referenceAssetIds: [REF, REF2] })
+      referenceAssetIds: [REF, REF2],
+    })
+    expect(jobProjectName(JOB, [])).toBeNull()
+    expect(jobProjectName({ projectId: PROJECT }, [{ id: PROJECT, title: 'Serum cứu da' }])).toBe('Serum cứu da')
+    expect(jobProjectName({ projectId: PROJECT }, undefined)).toBe('Dự án video')
+    expect(projectPath(PROJECT)).toBe(`/xuong-video/du-an/${PROJECT}`)
+  })
+
+  it('xoá nháp sessionStorage 10.2; lỗi bộ nhớ bỏ qua', () => {
+    const map = new Map([[STUDIO_LEGACY_DRAFT_KEY, '{}']])
+    clearLegacyDraft({ removeItem: (k: string) => void map.delete(k) })
+    expect(map.has('ottm.studio.draft')).toBe(false)
+    expect(() =>
+      clearLegacyDraft({
+        removeItem: () => {
+          throw new Error('denied')
+        },
+      }),
+    ).not.toThrow()
+    expect(() => clearLegacyDraft(undefined)).not.toThrow()
   })
 
   it('trạng thái thẻ Tài khoản Muse', () => {
@@ -261,5 +227,154 @@ describe('lib/studio', () => {
     expect(museCardState({ ...base, loggedIn: true }, false)).toBe('logged_in')
     expect(museCardState({ ...base, pendingLogin: { contactHint: 'c***@x.vn', expiresAt: '2026-12-20T03:10:00.000Z' } }, false)).toBe('awaiting_otp')
     expect(museCardState(base, false)).toBe('logged_out')
+  })
+})
+
+describe('lib/studio-project: thanh bước, lưu tự động, lỗi', () => {
+  it('dấu bước: chưa làm / đã duyệt / cần làm lại; mở bước sau khi các bước trước đã duyệt', () => {
+    expect(stepMarks(state())).toEqual({ brief: 'todo', script: 'todo', video: 'todo' })
+    const ok = state({ approved: { brief: true, story: true, script: true }, story: STORY, script: SCRIPT, prompt: 'Prompt đủ dài' })
+    expect(stepMarks(ok)).toEqual({ brief: 'done', script: 'done', video: 'done' })
+    // Sửa brief sau khi đã có cốt truyện → brief cần làm lại; duyệt lại → cốt truyện "đã đổi".
+    expect(stepMarks({ ...ok, approved: { brief: false, story: true, script: true } }).brief).toBe('redo')
+    expect(stepMarks({ ...ok, stale: { story: true, script: false, prompt: false } }).script).toBe('redo')
+    expect(stepMarks({ ...ok, stale: { story: false, script: false, prompt: true } }).video).toBe('redo')
+    expect(canOpenTab(state(), 'brief')).toBe(true)
+    expect(canOpenTab(state(), 'script')).toBe(false)
+    expect(canOpenTab(state({ approved: { brief: true, story: false, script: false } }), 'script')).toBe(true)
+    expect(canOpenTab(state({ approved: { brief: true, story: true, script: false } }), 'video')).toBe(false)
+    expect(canOpenTab(ok, 'video')).toBe(true)
+    expect([initialTab(state()), initialTab(state({ approved: { brief: true, story: false, script: false } })), initialTab(ok)]).toEqual(['brief', 'script', 'video'])
+  })
+
+  it('body PATCH chỉ gồm phần đã đổi (bỏ phần chưa có) + revision, khớp schema server', () => {
+    const edit = editOf({ brief: VIDEO_BRIEF_DRAFT_DEFAULT, story: STORY, script: null, prompt: null } as unknown as VideoProjectDto)
+    const body = patchBody(edit, ['brief', 'story', 'script', 'prompt'], 3)
+    expect(body).toEqual({ revision: 3, brief: VIDEO_BRIEF_DRAFT_DEFAULT, story: STORY })
+    expect(PatchVideoProjectRequest.safeParse(body).success).toBe(true)
+    expect(patchBody({ ...edit, prompt: '' }, ['prompt'], 0)).toEqual({ revision: 0, prompt: '' })
+  })
+
+  it('câu lỗi: VALIDATION_FAILED → mọi câu (không trùng); mã khác → một câu tiếng Việt', () => {
+    const err = new ApiError('VALIDATION_FAILED', 400, 'x', [{ message: 'Tối đa 7 cảnh cho 30 giây' }, { message: 'Cảnh 2: chọn người nói' }, { message: 'Tối đa 7 cảnh cho 30 giây' }])
+    expect(errorLines(err)).toEqual(['Tối đa 7 cảnh cho 30 giây', 'Cảnh 2: chọn người nói'])
+    expect(errorLines(new ApiError('VERSION_CONFLICT', 409, 'x'))).toEqual(['Dữ liệu vừa được thay đổi ở nơi khác. Tải lại để xem bản mới nhất.'])
+    expect(errorLines(new ApiError('AI_PROVIDER_ERROR', 502, 'x'))[0]).toMatch(/\p{L}/u)
+  })
+
+  it('ô giây: giữ số cũ khi rỗng / sai; dấu phẩy; làm tròn 0,1; kẹp 0…30', () => {
+    expect(parseSecondsInput('', 4)).toBe(4)
+    expect(parseSecondsInput('  ', 4)).toBe(4)
+    expect(parseSecondsInput('abc', 4)).toBe(4)
+    expect(parseSecondsInput('6,5', 4)).toBe(6.5)
+    expect(parseSecondsInput('7.25', 4)).toBe(7.3)
+    expect(parseSecondsInput('-2', 4)).toBe(0)
+    expect(parseSecondsInput('99', 4)).toBe(30)
+    expect(parseSecondsInput('0', 4)).toBe(0)
+  })
+})
+
+describe('lib/studio-project: brief, cốt truyện, bảng cảnh', () => {
+  it('ảnh brief: mặc định sản phẩm, không trùng, trần; chỉ một ảnh nhân vật; bỏ ảnh', () => {
+    let brief = addBriefRef(VIDEO_BRIEF_DRAFT_DEFAULT, REF)
+    brief = addBriefRef(brief, REF)
+    brief = addBriefRef(brief, REF2)
+    expect(brief.references).toEqual([
+      { assetId: REF, role: 'product' },
+      { assetId: REF2, role: 'product' },
+    ])
+    brief = setBriefRefRole(brief, 0, 'character')
+    brief = setBriefRefRole(brief, 1, 'character')
+    expect(brief.references.map((r) => r.role)).toEqual(['product', 'character'])
+    expect(removeBriefRef(brief, REF).references).toEqual([{ assetId: REF2, role: 'character' }])
+    const full = [REF, REF2, REF3, '0190a0a0-0000-7000-8000-000000000005'].reduce(addBriefRef, VIDEO_BRIEF_DRAFT_DEFAULT)
+    expect(addBriefRef(full, '0190a0a0-0000-7000-8000-000000000006').references).toHaveLength(VIDEO_REFERENCE_MAX)
+  })
+
+  it('cốt truyện: nhịp thêm / sửa / xoá (≤ 6); vai thêm theo khoá c1, c2, c3 (≤ 3)', () => {
+    let story = emptyStory()
+    expect(story).toEqual({ title: '', logline: '', beats: [''], cast: [] })
+    story = updateBeat(addBeat(story), 1, 'Nhịp 2')
+    expect(story.beats).toEqual(['', 'Nhịp 2'])
+    expect(removeBeat(story, 0).beats).toEqual(['Nhịp 2'])
+    const six = { ...story, beats: Array.from({ length: VIDEO_STORY_BEATS_MAX }, () => 'x') }
+    expect(addBeat(six)).toBe(six)
+    story = addCast(addCast(story))
+    expect(story.cast.map((c) => c.key)).toEqual(['c1', 'c2'])
+    story = updateCast(story, 1, { name: 'Minh' })
+    expect(story.cast[1]).toEqual({ key: 'c2', name: 'Minh', role: '', look: '', voice: '' })
+    const full = addCast(story)
+    expect(full.cast).toHaveLength(VIDEO_CAST_MAX)
+    expect(addCast(full)).toBe(full)
+  })
+
+  it('xoá vai: vai sau dồn khoá; kịch bản bỏ người nói / trong cảnh của vai đã xoá, đổi khoá vai sau', () => {
+    const out = removeCast(STORY, SCRIPT, 0)
+    expect(out.story.cast.map((c) => [c.key, c.name])).toEqual([
+      ['c1', 'Minh'],
+      ['c2', ''],
+    ])
+    expect(out.script!.scenes.map((s) => [s.speaker, s.onScreen])).toEqual([
+      ['', []],
+      ['c1', ['c1']],
+      ['c2', ['c2']],
+    ])
+    expect(out.script!.hookOptions.map((s) => s.speaker)).toEqual(['', 'c1'])
+    expect(removeCast(STORY, null, 2)).toEqual({ story: { ...STORY, cast: STORY.cast.slice(0, 2) }, script: null })
+    expect(removeCast(STORY, SCRIPT, 5)).toEqual({ story: STORY, script: SCRIPT })
+  })
+
+  it('mở đầu: chọn phương án thay mô tả / lời / người nói, giữ mốc giây; sửa tay → -1', () => {
+    expect(selectedHook(SCRIPT)).toBe(0)
+    const picked = hookPick(SCRIPT, 1)
+    expect(picked.scenes[0]).toEqual(S(0, 5, 'Kết quả', 'Mịn liền nè', 'c2', ['c2']))
+    expect(selectedHook(picked)).toBe(1)
+    expect(selectedHook(updateScene(SCRIPT, 0, { line: 'Sửa tay' }))).toBe(-1)
+    expect(hookPick(SCRIPT, 9)).toBe(SCRIPT)
+  })
+
+  it('người nói luôn trong cảnh; không bỏ được người nói khỏi "Trong cảnh"; bật / tắt vai khác theo thứ tự', () => {
+    const s1 = setSceneSpeaker(SCRIPT, 2, 'c1')
+    expect(s1.scenes[2]).toMatchObject({ speaker: 'c1', onScreen: ['c1', 'c3'] })
+    expect(toggleOnScreen(s1, 2, 'c1')).toBe(s1)
+    expect(toggleOnScreen(s1, 2, 'c3').scenes[2]!.onScreen).toEqual(['c1'])
+    expect(toggleOnScreen(s1, 2, 'c2').scenes[2]!.onScreen).toEqual(['c1', 'c2', 'c3'])
+    expect(setSceneSpeaker(SCRIPT, 0, '').scenes[0]).toMatchObject({ speaker: '', onScreen: ['c1'] })
+  })
+
+  it('thêm cảnh chia đôi (≤ 8); xoá cảnh chia lại thời gian; âm tiết từng cảnh; kịch bản trống', () => {
+    const added = addSceneAfter(SCRIPT, 1)
+    expect(added.scenes.map((s) => [s.startSec, s.endSec])).toEqual([
+      [0, 5],
+      [5, 7.5],
+      [7.5, 10],
+      [10, 15],
+    ])
+    expect(added.scenes[2]).toMatchObject({ shot: '', line: '', speaker: '', onScreen: [] })
+    const eight = { ...SCRIPT, scenes: Array.from({ length: VIDEO_SCENES_MAX }, (_, i) => S(i, i + 1, 'x')) }
+    expect(addSceneAfter(eight, 0)).toBe(eight)
+    const removed = removeScene(SCRIPT, 1, 15)
+    expect(removed.scenes.map((s) => [s.startSec, s.endSec])).toEqual([
+      [0, 7.5],
+      [7.5, 15],
+    ])
+    expect(removeScene({ ...SCRIPT, scenes: [S(0, 15, 'a')] }, 0, 15).scenes).toHaveLength(1)
+    expect(sceneSpeech(S(0, 4, 'a', 'mua '.repeat(18).trim()))).toEqual({ used: 18, budget: 18, over: false })
+    expect(sceneSpeech(S(0, 4, 'a', 'mua '.repeat(19).trim()))).toEqual({ used: 19, budget: 18, over: true })
+    expect(emptyScript(20)).toEqual({ title: '', hookOptions: [], scenes: [S(0, 20, '')] })
+  })
+
+  it('cột Người nói theo kiểu giọng; tên ngắn của vai', () => {
+    expect(speakerOptions('dialogue', STORY.cast)).toEqual([
+      { value: '', label: 'Không lời' },
+      { value: 'c1', label: 'Lan' },
+      { value: 'c2', label: 'Minh' },
+      { value: 'c3', label: 'Vai 3' },
+    ])
+    expect(speakerOptions('voiceover', STORY.cast)).toEqual([{ value: '', label: 'Giọng đọc' }])
+    expect(speakerOptions('none', [])).toEqual([{ value: '', label: 'Không lời' }])
+    expect(castLabel(STORY.cast, 'c2')).toBe('Minh')
+    expect(castLabel(STORY.cast, 'c3')).toBe('Vai 3')
+    expect(castLabel([], 'c1')).toBe('c1')
   })
 })

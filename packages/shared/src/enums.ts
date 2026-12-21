@@ -198,6 +198,8 @@ export const AI_FEATURES = [
   'studio_prompt',
   // Story 10.2: "AI viết kịch bản" ở Xưởng video (model chữ, kịch bản tiếng Việt có danh sách cảnh).
   'studio_script',
+  // Story 10.3: "AI viết cốt truyện" ở dự án video (model chữ, cốt truyện + dàn vai tiếng Việt).
+  'studio_story',
 ] as const
 export const AiFeature = z.enum(AI_FEATURES)
 export type AiFeature = z.infer<typeof AiFeature>

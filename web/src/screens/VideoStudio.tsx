@@ -1,130 +1,57 @@
-// Xưởng video `/xuong-video` (Story 10.1 / 10.2): khu riêng, KHÔNG nối vào Soạn bài / chiến dịch. Ba phần:
+// Xưởng video `/xuong-video` (Story 10.1 / 10.2 / 10.3): khu riêng, KHÔNG nối vào Soạn bài / chiến dịch. Bốn phần:
 // - Thẻ "Tài khoản Muse": trạng thái (chưa cấu hình / dịch vụ không trả lời / chưa đăng nhập / chờ mã / đã đăng nhập);
 //   email → "Gửi mã" → nhập mã OTP → "Xác nhận"; "Đăng xuất". Email và mã không lưu ở trình duyệt.
-// - Tạo video (Story 10.2): trình hướng dẫn 3 bước — 1 Brief (sản phẩm, kiểu video, thông điệp, lợi ích, ưu đãi, nhân vật,
-//   giọng, nhạc, khung, thời lượng, ảnh tham khảo có vai trò) → "AI viết kịch bản" → 2 Kịch bản (chọn cảnh mở đầu, sửa
-//   từng cảnh, thêm / xoá, chia lại thời gian, đếm âm tiết) → "Tiếp: ghép prompt" → 3 Prompt & tạo (sửa prompt tiếng Anh,
-//   "Tạo video"). "Tự viết prompt" nhảy thẳng bước 3 như 10.1. Quay lại không mất dữ liệu; nháp lưu `sessionStorage`.
-// - Thư viện: thẻ video theo trạng thái (Đang chờ / Đang tạo / Xong / Lỗi), tiêu đề kịch bản + kiểu video, phát thử, tải
-//   về, "Tạo lại" (cùng prompt + ảnh + brief + kịch bản), "Dùng lại kịch bản" (nạp vào trình hướng dẫn ở bước 2), xoá (hỏi
-//   xác nhận). Còn video đang chạy → hỏi lại mỗi 5 giây.
-import {
-  ArrowLeft,
-  ArrowRight,
-  Clapperboard,
-  Download,
-  FilePenLine,
-  ImagePlus,
-  LogOut,
-  Mail,
-  Plus,
-  RefreshCw,
-  RotateCcw,
-  ShieldCheck,
-  Square,
-  Trash2,
-  Video,
-  X,
-} from 'lucide-react'
-import { useEffect, useRef, useState, type ChangeEvent, type Dispatch, type SetStateAction } from 'react'
-import {
-  VIDEO_BENEFITS_MAX,
-  VIDEO_CHARACTER_MAX,
-  VIDEO_IDEA_MAX,
-  VIDEO_OFFER_MAX,
-  VIDEO_PRODUCT_NAME_MAX,
-  VIDEO_PROMPT_MAX,
-  VIDEO_REFERENCE_MAX,
-  VIDEO_SCENE_COUNT_HINT,
-  VIDEO_SCENE_LINE_MAX,
-  VIDEO_SCENE_SHOT_MAX,
-  VIDEO_SCENES_MAX,
-  VIDEO_SCRIPT_TITLE_MAX,
-  VIDEO_VOICE_NOTE,
-  normalizeScript,
-  type VideoDuration,
-  type VideoFormat,
-  type VideoJobDto,
-  type VideoReferenceRole,
-  type VideoScript,
-} from '@ottm/shared'
-import { AiLockHint } from '../components/AiLockHint'
+// - Thẻ "Dự án video" (Story 10.3): danh sách dự án lưu trên server (tên, bước xa nhất đã tới, lần sửa cuối) + "Dự án mới"
+//   → mở màn dự án `/xuong-video/du-an/:id` (Brief → Kịch bản → Video). Xoá dự án hỏi xác nhận (video đã tạo vẫn giữ).
+// - Thẻ "Tự viết prompt" (thu gọn mặc định): prompt tiếng Anh + khung + thời lượng + ảnh → tạo video như 10.1.
+// - Thư viện: thẻ video theo trạng thái (Đang chờ / Đang tạo / Xong / Lỗi), tên dự án + "Mở dự án", phát thử, tải về, "Tạo
+//   lại" (cùng prompt + ảnh + brief + kịch bản), "Dùng lại kịch bản" (video 10.2 cũ → dự án mới), xoá (hỏi xác nhận). Còn
+//   video đang chạy → hỏi lại mỗi 5 giây.
+// Story 10.3: bỏ nháp `sessionStorage` của 10.2 — khoá cũ bị xoá khi tải màn.
+import { ChevronDown, ChevronUp, Clapperboard, FolderOpen, ImagePlus, LogOut, Mail, Plus, RefreshCw, ShieldCheck, Trash2, Video, X } from 'lucide-react'
+import { useEffect, useRef, useState, type ChangeEvent } from 'react'
+import { useNavigate } from 'react-router-dom'
+import { VIDEO_BRIEF_DRAFT_DEFAULT, VIDEO_PROMPT_MAX, VIDEO_REFERENCE_MAX, type VideoDuration, type VideoJobDto, type VideoProjectSummary } from '@ottm/shared'
 import { Content } from '../components/AppShell'
 import { ScreenSkeleton } from '../components/Skeleton'
-import { Button, Card, CardHeader, Chip, EmptyState, Field, Input, Modal, PageHeader, Segmented, Select, Switch, Textarea, cn } from '../components/ui'
+import { Button, Card, CardHeader, Chip, EmptyState, Field, Input, Modal, PageHeader, Segmented, Textarea } from '../components/ui'
+import { JobCard } from '../components/VideoJobCard'
 import { useApp } from '../lib/app-context'
 import { IMAGE_ACCEPT, composerErrorMessage, imageFileIssue, useUploadPostImage } from '../lib/composer'
 import { errorMessageOf } from '../lib/error-messages'
 import {
   ASPECT_OPTIONS,
   DURATION_OPTIONS,
-  EMPTY_DRAFT,
-  FORMAT_OPTIONS,
-  JOB_STATUS_LABEL,
-  JOB_STATUS_TONE,
-  ROLE_OPTIONS,
-  VOICE_OPTIONS,
-  WIZARD_STEPS,
-  addRef,
-  addSceneAfter,
-  briefIssue,
+  EMPTY_MANUAL,
+  PROJECT_STEP_LABEL,
+  addManualRef,
   canAddReference,
-  canReuseScript,
-  createJobBody,
-  draftFromJob,
-  formatBytes,
-  hookPick,
-  isActiveJob,
-  jobMeta,
-  loadDraft,
+  clearLegacyDraft,
+  jobProjectName,
+  manualJobBody,
   museCardState,
-  promptBody,
+  projectPath,
   promptIssue,
   recreateJobBody,
-  removeScene,
-  saveDraft,
-  scriptBody,
-  promptFingerprint,
-  promptStale,
-  scriptIssue,
-  selectedHook,
-  setRefRole,
-  speechCount,
-  updateScene,
+  shortTime,
   useCreateVideoJob,
+  useCreateVideoProject,
   useDeleteVideoJob,
+  useDeleteVideoProject,
   useMuseConfirm,
   useMuseLogin,
   useMuseLogout,
   useStudioStatus,
   useVideoJobs,
-  useVideoPrompt,
-  useVideoScript,
-  videoDownloadUrl,
-  videoFileName,
-  type StudioDraft,
-  type WizardStep,
+  useVideoProjects,
+  type ManualDraft,
 } from '../lib/studio'
-
-/** Nháp ban đầu: bản lưu trong `sessionStorage` của tab (nếu còn). */
-const initialDraft = (): StudioDraft => (typeof sessionStorage === 'undefined' ? null : loadDraft(sessionStorage)) ?? EMPTY_DRAFT
 
 export default function VideoStudio() {
   const status = useStudioStatus()
   const jobs = useVideoJobs()
-  const { notify } = useApp()
   const loggedIn = status.data?.loggedIn === true
-  const [draft, setDraft] = useState<StudioDraft>(initialDraft)
-  const wizardRef = useRef<HTMLDivElement>(null)
-  useEffect(() => saveDraft(sessionStorage, draft), [draft])
-
-  const reuseScript = (job: VideoJobDto) => {
-    const loaded = draftFromJob(job)
-    if (!loaded) return
-    setDraft(loaded.draft)
-    notify(loaded.dropped ? `Đã nạp kịch bản — bỏ ${loaded.dropped} ảnh tham khảo đã bị xoá` : 'Đã nạp kịch bản vào bước 2')
-    wizardRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' })
-  }
+  useEffect(() => clearLegacyDraft(typeof sessionStorage === 'undefined' ? undefined : sessionStorage), [])
 
   if (status.isPending && jobs.isPending) return <ScreenSkeleton label="Đang tải Xưởng video…" />
 
@@ -132,16 +59,15 @@ export default function VideoStudio() {
     <Content>
       <PageHeader
         title="Xưởng video"
-        subtitle="Tạo video ngắn bằng Muse từ brief, kịch bản và ảnh sản phẩm — khu riêng, không tự đăng lên trang"
+        subtitle="Tạo video ngắn bằng Muse theo từng bước: brief → cốt truyện → kịch bản → video — khu riêng, không tự đăng lên trang"
       />
       <div className="grid grid-cols-1 gap-6 xl:grid-cols-[minmax(0,1.25fr)_minmax(0,1fr)]">
         <div className="flex min-w-0 flex-col gap-6">
           <MuseCard />
-          <div ref={wizardRef} className="scroll-mt-4">
-            <WizardCard loggedIn={loggedIn} draft={draft} setDraft={setDraft} />
-          </div>
+          <ProjectsCard />
+          <ManualCard loggedIn={loggedIn} />
         </div>
-        <LibraryCard loggedIn={loggedIn} onReuse={reuseScript} />
+        <LibraryCard loggedIn={loggedIn} />
       </div>
     </Content>
   )
@@ -263,161 +189,122 @@ function MuseCard() {
   )
 }
 
-/* ---------- Tạo video: trình hướng dẫn 3 bước ---------- */
+/* ---------- Dự án video (Story 10.3) ---------- */
 
-interface WizardProps {
-  loggedIn: boolean
-  draft: StudioDraft
-  setDraft: Dispatch<SetStateAction<StudioDraft>>
-}
+function ProjectsCard() {
+  const projects = useVideoProjects()
+  const create = useCreateVideoProject()
+  const remove = useDeleteVideoProject()
+  const navigate = useNavigate()
+  const { scopedPages, notify } = useApp()
+  const [confirming, setConfirming] = useState<VideoProjectSummary | null>(null)
+  const items = projects.data?.projects ?? []
 
-/** Lỗi AI để hiện (huỷ bằng nút "Dừng" thì không). */
-const aiError = (err: unknown) => (err && !(err instanceof DOMException) ? composerErrorMessage(err) : null)
-
-/** Gọi AI huỷ được: giữ một `AbortController`, rời màn → huỷ request thật (không tốn thêm token). */
-function useAbortable() {
-  const abort = useRef<AbortController | null>(null)
-  useEffect(() => () => abort.current?.abort(), [])
-  return {
-    start: () => {
-      abort.current?.abort()
-      const controller = new AbortController()
-      abort.current = controller
-      return controller
-    },
-    done: (controller: AbortController) => {
-      if (abort.current === controller) abort.current = null
-    },
-    stop: () => {
-      abort.current?.abort()
-      abort.current = null
-    },
-  }
-}
-
-function WizardCard({ loggedIn, draft, setDraft }: WizardProps) {
-  const { scopedPages } = useApp()
-  const pageIds = scopedPages.map((p) => p.id)
-  const writeScript = useVideoScript()
-  const writePrompt = useVideoPrompt()
-  const abortable = useAbortable()
-  const set = (patch: Partial<StudioDraft>) => setDraft((d) => ({ ...d, ...patch }))
-  const goto = (step: WizardStep) => set({ step })
-
-  const runScript = () => {
-    const controller = abortable.start()
-    writeScript.mutate(
-      { body: scriptBody(draft, pageIds), signal: controller.signal },
-      {
-        onSuccess: (res) => setDraft((d) => ({ ...d, script: res.script, manual: false, step: 2 })),
-        onSettled: () => abortable.done(controller),
-      },
+  const createProject = () => {
+    const pageIds = scopedPages.map((p) => p.id)
+    create.mutate(
+      { brief: { ...VIDEO_BRIEF_DRAFT_DEFAULT, ...(pageIds.length ? { pageIds } : {}) } },
+      { onSuccess: (project) => navigate(projectPath(project.id)) },
     )
   }
-  const runPrompt = (script: VideoScript) => {
-    const controller = abortable.start()
-    writePrompt.mutate(
-      { body: promptBody({ ...draft, script }, pageIds), signal: controller.signal },
-      {
-        onSuccess: (res) =>
-          setDraft((d) => {
-            const next = { ...d, script, manual: false }
-            return { ...next, prompt: res.prompt, promptSource: promptFingerprint(next), step: 3 }
-          }),
-        onSettled: () => abortable.done(controller),
+  const doDelete = () => {
+    if (!confirming) return
+    remove.mutate(confirming.id, {
+      onSuccess: () => {
+        setConfirming(null)
+        notify('Đã xoá dự án')
       },
-    )
+    })
   }
-  const stop = () => {
-    abortable.stop()
-    writeScript.reset()
-    writePrompt.reset()
-  }
-
-  // Bước tới được: 2 khi đã có kịch bản; 3 khi có kịch bản, đã có prompt hoặc đang tự viết.
-  const reachable = (step: WizardStep) => step === 1 || (step === 2 ? draft.script !== null : draft.script !== null || draft.manual || !!draft.prompt)
 
   return (
     <Card>
-      <CardHeader title="Tạo video" subtitle="Brief → AI viết kịch bản tiếng Việt → ghép prompt cho Muse; sửa được ở mọi bước" />
-      <div className="flex flex-col gap-4 p-4 pt-0">
-        <ol className="flex flex-wrap items-center gap-1 text-[13px]" aria-label="Các bước tạo video">
-          {WIZARD_STEPS.map((s, i) => (
-            <li key={s.id} className="flex items-center gap-1">
-              {i > 0 && <span className="px-1 text-muted-foreground">·</span>}
-              <button
-                type="button"
-                disabled={!reachable(s.id)}
-                aria-current={draft.step === s.id ? 'step' : undefined}
-                onClick={() => goto(s.id)}
-                className={cn(
-                  'rounded-full px-3 py-1 font-medium disabled:cursor-not-allowed disabled:opacity-50',
-                  draft.step === s.id ? 'bg-primary-soft text-primary-hover' : 'text-muted-foreground hover:text-foreground',
-                )}
-              >
-                {s.id} {s.label}
-              </button>
-            </li>
-          ))}
-        </ol>
-        {draft.step === 1 && (
-          <BriefStep draft={draft} setDraft={setDraft} busy={writeScript.isPending} error={aiError(writeScript.error)} onWrite={runScript} onStop={stop} />
+      <CardHeader
+        title="Dự án video"
+        subtitle="Mỗi video là một dự án lưu trên máy chủ — làm tiếp lúc nào cũng được"
+        action={
+          <Button variant="primary" size="sm" icon={<Plus size={14} />} disabled={create.isPending} onClick={createProject}>
+            {create.isPending ? 'Đang tạo…' : 'Dự án mới'}
+          </Button>
+        }
+      />
+      <div className="p-4 pt-0">
+        {projects.isError ? (
+          <div className="flex items-center justify-between text-sm">
+            <span className="text-danger">{errorMessageOf(projects.error)}</span>
+            <Button size="sm" onClick={() => void projects.refetch()}>
+              Thử lại
+            </Button>
+          </div>
+        ) : projects.isPending ? (
+          <p className="text-sm text-muted-foreground">Đang tải…</p>
+        ) : items.length === 0 ? (
+          <EmptyState icon={<Clapperboard size={22} />} title="Chưa có dự án nào">
+            Bấm "Dự án mới": nhập brief, AI viết cốt truyện và kịch bản có thoại, bạn góp ý nhiều vòng rồi mới tạo video.
+          </EmptyState>
+        ) : (
+          <ul className="flex flex-col divide-y divide-border">
+            {items.map((p) => (
+              <li key={p.id} className="flex flex-wrap items-center justify-between gap-2 py-2">
+                <button type="button" className="min-w-0 flex-1 text-left" onClick={() => navigate(projectPath(p.id))}>
+                  <span className="block truncate text-sm font-medium hover:text-primary">{p.title}</span>
+                  <span className="block truncate text-xs text-muted-foreground">
+                    {p.productName && p.productName !== p.title ? `${p.productName} · ` : ''}
+                    {PROJECT_STEP_LABEL[p.step]} · sửa {shortTime(p.updatedAt)}
+                  </span>
+                </button>
+                <div className="flex items-center gap-1">
+                  <Button size="sm" variant="ghost" icon={<FolderOpen size={13} />} onClick={() => navigate(projectPath(p.id))}>
+                    Mở
+                  </Button>
+                  <Button size="sm" variant="ghost" icon={<Trash2 size={13} />} aria-label={`Xoá dự án ${p.title}`} onClick={() => setConfirming(p)} />
+                </div>
+              </li>
+            ))}
+          </ul>
         )}
-        {draft.step === 2 && draft.script && (
-          <ScriptStep
-            draft={draft}
-            script={draft.script}
-            setScript={(script) => set({ script })}
-            busy={writeScript.isPending || writePrompt.isPending}
-            pendingLabel={writeScript.isPending ? 'AI đang viết lại kịch bản…' : 'AI đang ghép prompt…'}
-            error={aiError(writeScript.error) ?? aiError(writePrompt.error)}
-            onRewrite={runScript}
-            onNext={runPrompt}
-            onBack={() => goto(1)}
-            onStop={stop}
-          />
-        )}
-        {draft.step === 3 && (
-          <PromptStep
-            loggedIn={loggedIn}
-            draft={draft}
-            setDraft={setDraft}
-            pageIds={pageIds}
-            busy={writePrompt.isPending}
-            error={aiError(writePrompt.error)}
-            onReassemble={draft.script && !draft.manual ? () => runPrompt(draft.script!) : undefined}
-            onStop={stop}
-          />
-        )}
+        {create.error ? <p className="mt-2 text-sm text-danger">{composerErrorMessage(create.error)}</p> : null}
       </div>
+      <Modal
+        open={confirming !== null}
+        onClose={() => {
+          setConfirming(null)
+          remove.reset()
+        }}
+        title="Xoá dự án?"
+        footer={
+          <>
+            <Button variant="ghost" onClick={() => setConfirming(null)}>
+              Huỷ
+            </Button>
+            <Button variant="danger" icon={<Trash2 size={14} />} disabled={remove.isPending} onClick={doDelete}>
+              Xoá
+            </Button>
+          </>
+        }
+      >
+        <p className="text-sm">
+          Dự án «{confirming?.title}» bị xoá cùng cốt truyện, kịch bản và các phiên bản, không khôi phục được. Video đã tạo từ dự án
+          vẫn còn trong Thư viện.
+        </p>
+        {remove.error ? <p className="mt-2 text-sm text-danger">{errorMessageOf(remove.error)}</p> : null}
+      </Modal>
     </Card>
   )
 }
 
-/* ---------- Bước 1: Brief ---------- */
+/* ---------- Tự viết prompt (biến thể job cũ, thu gọn mặc định) ---------- */
 
-function BriefStep({
-  draft,
-  setDraft,
-  busy,
-  error,
-  onWrite,
-  onStop,
-}: {
-  draft: StudioDraft
-  setDraft: Dispatch<SetStateAction<StudioDraft>>
-  busy: boolean
-  error: string | null
-  onWrite: () => void
-  onStop: () => void
-}) {
-  const { aiLock } = useApp()
+function ManualCard({ loggedIn }: { loggedIn: boolean }) {
+  const [open, setOpen] = useState(false)
+  const [draft, setDraft] = useState<ManualDraft>(EMPTY_MANUAL)
+  const create = useCreateVideoJob()
   const upload = useUploadPostImage()
+  const { notify } = useApp()
   const [uploadError, setUploadError] = useState<string | null>(null)
   const fileInput = useRef<HTMLInputElement>(null)
-  const set = (patch: Partial<StudioDraft>) => setDraft((d) => ({ ...d, ...patch }))
-  const issue = briefIssue(draft)
-  const [minScenes, maxScenes] = VIDEO_SCENE_COUNT_HINT[draft.durationSec]
+  const issue = promptIssue(draft.prompt)
+  const set = (patch: Partial<ManualDraft>) => setDraft((d) => ({ ...d, ...patch }))
 
   const onFiles = async (e: ChangeEvent<HTMLInputElement>) => {
     const files = [...(e.target.files ?? [])]
@@ -434,436 +321,117 @@ function BriefStep({
       try {
         const asset = await upload.mutateAsync(file)
         count++
-        setDraft((d) => ({ ...d, refs: addRef(d.refs, asset) }))
+        setDraft((d) => ({ ...d, refs: addManualRef(d.refs, asset) }))
       } catch (err) {
         setUploadError(composerErrorMessage(err))
       }
     }
   }
 
-  return (
-    <div className="flex flex-col gap-4">
-      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-        <Field label="Tên sản phẩm" hint={`${draft.productName.length}/${VIDEO_PRODUCT_NAME_MAX}`}>
-          <Input maxLength={VIDEO_PRODUCT_NAME_MAX} placeholder="Vd: Serum B5 phục hồi" value={draft.productName} onChange={(e) => set({ productName: e.target.value })} />
-        </Field>
-        <Field label="Kiểu video">
-          <Select options={FORMAT_OPTIONS} value={draft.format} onChange={(e) => set({ format: e.target.value as VideoFormat })} />
-        </Field>
-      </div>
-      <Field label="Thông điệp / ý tưởng" hint={`${draft.idea.length}/${VIDEO_IDEA_MAX}`}>
-        <Textarea
-          rows={3}
-          maxLength={VIDEO_IDEA_MAX}
-          placeholder="Vd: Da khô căng sau một đêm ngủ điều hoà — thoa serum là dịu ngay, đi làm tự tin"
-          value={draft.idea}
-          onChange={(e) => set({ idea: e.target.value })}
-        />
-      </Field>
-      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-        <Field label="Lợi ích chính (tuỳ chọn)" hint={`2–3 ý, cách nhau dấu phẩy · ${draft.benefits.length}/${VIDEO_BENEFITS_MAX}`}>
-          <Input maxLength={VIDEO_BENEFITS_MAX} placeholder="Thấm nhanh, không bết, dịu da" value={draft.benefits} onChange={(e) => set({ benefits: e.target.value })} />
-        </Field>
-        <Field label="Ưu đãi (tuỳ chọn)" hint="Cảnh cuối dùng đúng ưu đãi này">
-          <Input maxLength={VIDEO_OFFER_MAX} placeholder="Giảm 20% tuần này" value={draft.offer} onChange={(e) => set({ offer: e.target.value })} />
-        </Field>
-      </div>
-      <Field label="Nhân vật (tuỳ chọn)" hint="Trống = không có người, hoặc chỉ tay cầm sản phẩm. Mô tả cố định để mọi cảnh cùng một người.">
-        <Textarea
-          rows={2}
-          maxLength={VIDEO_CHARACTER_MAX}
-          placeholder="Vd: Cô gái khoảng 25 tuổi, tóc ngang vai, áo len trắng, trang điểm nhẹ"
-          value={draft.character}
-          onChange={(e) => set({ character: e.target.value })}
-        />
-      </Field>
-      <div className="flex flex-wrap gap-x-6 gap-y-3">
-        <Field label="Giọng" hint={VIDEO_VOICE_NOTE}>
-          <Segmented options={VOICE_OPTIONS} value={draft.voice} onChange={(voice) => set({ voice })} />
-        </Field>
-        <Field label="Nhạc nền">
-          <div className="flex h-9 items-center gap-2 text-sm">
-            <Switch checked={draft.music} onChange={(music) => set({ music })} label="Nhạc nền" />
-            <span className="text-muted-foreground">{draft.music ? 'Có' : 'Không nhạc'}</span>
-          </div>
-        </Field>
-      </div>
-      <div className="flex flex-wrap gap-x-6 gap-y-3">
-        <Field label="Khung hình">
-          <Segmented options={ASPECT_OPTIONS} value={draft.aspect} onChange={(aspect) => set({ aspect })} />
-        </Field>
-        <Field label="Thời lượng" hint={`Gợi ý ${minScenes}–${maxScenes} cảnh`}>
-          <Segmented options={DURATION_OPTIONS} value={`${draft.durationSec}`} onChange={(d) => set({ durationSec: Number(d) as VideoDuration })} />
-        </Field>
-      </div>
-      <Field label={`Ảnh tham khảo (tối đa ${VIDEO_REFERENCE_MAX})`} hint="Nên dùng 3–4 ảnh thật nhiều góc của cùng sản phẩm; tối đa 1 ảnh nhân vật">
-        <div className="flex flex-wrap items-start gap-3">
-          {draft.refs.map((r, i) => (
-            <div key={r.assetId} className="flex w-24 flex-col gap-1">
-              <div className="relative h-24 w-24 overflow-hidden rounded-md border border-border bg-slate-50">
-                <img src={r.url} alt={`Ảnh ${i + 1}`} className="h-full w-full object-cover" />
-                <span className="absolute left-1 top-1 rounded bg-white/90 px-1 text-[11px] font-medium">{i + 1}</span>
-                <button
-                  type="button"
-                  aria-label="Bỏ ảnh"
-                  className="absolute right-1 top-1 rounded-full bg-white/90 p-0.5 text-muted-foreground shadow hover:text-danger"
-                  onClick={() => set({ refs: draft.refs.filter((x) => x.assetId !== r.assetId) })}
-                >
-                  <X size={12} />
-                </button>
-              </div>
-              <Select
-                aria-label={`Vai trò ảnh ${i + 1}`}
-                options={ROLE_OPTIONS}
-                value={r.role}
-                className="h-8 px-2 text-xs"
-                onChange={(e) => set({ refs: setRefRole(draft.refs, i, e.target.value as VideoReferenceRole) })}
-              />
-            </div>
-          ))}
-          {canAddReference(draft.refs.length) && (
-            <Button icon={<ImagePlus size={15} />} disabled={upload.isPending} onClick={() => fileInput.current?.click()}>
-              {upload.isPending ? 'Đang tải…' : 'Thêm ảnh'}
-            </Button>
-          )}
-          <input ref={fileInput} type="file" accept={IMAGE_ACCEPT} multiple hidden onChange={(e) => void onFiles(e)} />
-        </div>
-        {uploadError && <p className="mt-1 text-sm text-danger">{uploadError}</p>}
-      </Field>
-      <div className="flex flex-wrap items-center justify-between gap-3 border-t border-border pt-4">
-        <Button variant="ghost" icon={<FilePenLine size={14} />} onClick={() => set({ manual: true, step: 3 })}>
-          Tự viết prompt
-        </Button>
-        <div className="flex flex-wrap items-center gap-2">
-          {busy && <span className="text-sm text-muted-foreground">AI đang viết kịch bản…</span>}
-          {busy ? (
-            <Button variant="secondary" icon={<Square size={13} />} onClick={onStop}>
-              Dừng
-            </Button>
-          ) : (
-            <AiLockHint locked={aiLock.locked}>
-              <Button variant="ai" disabled={aiLock.locked || !!issue || upload.isPending} onClick={onWrite}>
-                {draft.script ? 'AI viết lại kịch bản' : 'AI viết kịch bản'}
-              </Button>
-            </AiLockHint>
-          )}
-        </div>
-      </div>
-      {issue && (draft.productName || draft.idea) ? <p className="text-sm text-muted-foreground">{issue}</p> : null}
-      {error && <p className="text-sm text-danger">{error}</p>}
-    </div>
-  )
-}
-
-/* ---------- Bước 2: Kịch bản ---------- */
-
-function ScriptStep({
-  draft,
-  script,
-  setScript,
-  busy,
-  pendingLabel,
-  error,
-  onRewrite,
-  onNext,
-  onBack,
-  onStop,
-}: {
-  draft: StudioDraft
-  script: VideoScript
-  setScript: (script: VideoScript) => void
-  busy: boolean
-  pendingLabel: string
-  error: string | null
-  onRewrite: () => void
-  onNext: (script: VideoScript) => void
-  onBack: () => void
-  onStop: () => void
-}) {
-  const { aiLock } = useApp()
-  const hook = selectedHook(script)
-  const speech = speechCount(script, draft.durationSec)
-  const issue = scriptIssue(script, draft.durationSec)
-  const silent = draft.voice === 'none'
-  const num = (v: string) => (v.trim() === '' ? 0 : Math.round(Number(v) * 10) / 10)
-
-  return (
-    <div className="flex flex-col gap-4">
-      <Field label="Tiêu đề" hint={`${script.title.length}/${VIDEO_SCRIPT_TITLE_MAX}`}>
-        <Input maxLength={VIDEO_SCRIPT_TITLE_MAX} value={script.title} onChange={(e) => setScript({ ...script, title: e.target.value })} />
-      </Field>
-      <fieldset className="flex flex-col gap-2">
-        <legend className="mb-1.5 text-[13px] font-medium">Cảnh mở đầu (0–3 giây) — chọn 1</legend>
-        {script.hookOptions.map((h, i) => (
-          <label
-            key={i}
-            className={cn(
-              'flex cursor-pointer gap-2 rounded-md border p-2 text-sm',
-              hook === i ? 'border-primary bg-primary-soft/40' : 'border-border hover:bg-slate-50',
-            )}
-          >
-            <input type="radio" name="hook" className="mt-1" checked={hook === i} onChange={() => setScript(hookPick(script, i))} />
-            <span className="min-w-0">
-              <span className="block">{h.shot}</span>
-              {h.line && <span className="block text-muted-foreground">“{h.line}”</span>}
-            </span>
-          </label>
-        ))}
-        {hook < 0 && <p className="text-xs text-muted-foreground">Cảnh 1 đã sửa tay — chọn lại một phương án sẽ thay mô tả và lời của cảnh 1.</p>}
-      </fieldset>
-      <div className="@container">
-        <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2">
-          <span className="text-[13px] font-medium">Các cảnh ({script.scenes.length}/{VIDEO_SCENES_MAX})</span>
-          <span className={cn('text-xs', speech.over ? 'font-medium text-danger' : 'text-muted-foreground')}>
-            Lời: {speech.used} / {speech.budget} âm tiết{speech.over ? ' — dài quá, Muse có thể nói không kịp' : ''}
-          </span>
-        </div>
-        <div className="hidden gap-2 px-1 pb-1 text-xs text-muted-foreground @2xl:grid @2xl:grid-cols-[11rem_minmax(0,1fr)_minmax(0,1fr)_auto]">
-          <span>Giây</span>
-          <span>Mô tả cảnh</span>
-          <span>Lời</span>
-          <span className="w-16" />
-        </div>
-        <ol className="flex flex-col gap-2">
-          {script.scenes.map((sc, i) => (
-            <li
-              key={i}
-              className="grid grid-cols-1 gap-2 rounded-md border border-border p-2 @2xl:grid-cols-[11rem_minmax(0,1fr)_minmax(0,1fr)_auto] @2xl:items-start"
-            >
-              <div className="flex items-center gap-1 text-sm">
-                <span className="w-5 shrink-0 text-xs text-muted-foreground">{i + 1}.</span>
-                <Input
-                  type="number"
-                  step={0.1}
-                  min={0}
-                  max={draft.durationSec}
-                  aria-label={`Cảnh ${i + 1} bắt đầu`}
-                  className="w-16 px-2"
-                  value={sc.startSec}
-                  onChange={(e) => setScript(updateScene(script, i, { startSec: num(e.target.value) }))}
-                />
-                <span>–</span>
-                <Input
-                  type="number"
-                  step={0.1}
-                  min={0}
-                  max={draft.durationSec}
-                  aria-label={`Cảnh ${i + 1} kết thúc`}
-                  className="w-16 px-2"
-                  value={sc.endSec}
-                  onChange={(e) => setScript(updateScene(script, i, { endSec: num(e.target.value) }))}
-                />
-              </div>
-              <Textarea
-                rows={3}
-                maxLength={VIDEO_SCENE_SHOT_MAX}
-                aria-label={`Cảnh ${i + 1}: mô tả`}
-                placeholder="Bối cảnh, hành động, góc máy"
-                value={sc.shot}
-                onChange={(e) => setScript(updateScene(script, i, { shot: e.target.value }))}
-              />
-              <Textarea
-                rows={3}
-                maxLength={VIDEO_SCENE_LINE_MAX}
-                aria-label={`Cảnh ${i + 1}: lời`}
-                placeholder={silent ? 'Video không lời' : 'Lời nói (trống = không lời)'}
-                disabled={silent}
-                value={sc.line}
-                onChange={(e) => setScript(updateScene(script, i, { line: e.target.value }))}
-              />
-              <div className="flex gap-1 @2xl:flex-col">
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  icon={<Plus size={13} />}
-                  aria-label={`Thêm cảnh sau cảnh ${i + 1}`}
-                  title="Thêm cảnh sau"
-                  disabled={script.scenes.length >= VIDEO_SCENES_MAX}
-                  onClick={() => setScript(addSceneAfter(script, i))}
-                />
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  icon={<Trash2 size={13} />}
-                  aria-label={`Xoá cảnh ${i + 1}`}
-                  title="Xoá cảnh"
-                  disabled={script.scenes.length <= 1}
-                  onClick={() => setScript(removeScene(script, i, draft.durationSec))}
-                />
-              </div>
-            </li>
-          ))}
-        </ol>
-        <div className="mt-2 flex flex-wrap items-center gap-2">
-          <Button size="sm" icon={<RefreshCw size={13} />} onClick={() => setScript(normalizeScript(script, draft.durationSec))}>
-            Chia lại thời gian
-          </Button>
-          {issue && <span className="text-sm text-danger">{issue}</span>}
-        </div>
-      </div>
-      <div className="flex flex-wrap items-center justify-between gap-3 border-t border-border pt-4">
-        <Button variant="ghost" icon={<ArrowLeft size={14} />} onClick={onBack}>
-          Brief
-        </Button>
-        <div className="flex flex-wrap items-center gap-2">
-          {busy && <span className="text-sm text-muted-foreground">{pendingLabel}</span>}
-          {busy ? (
-            <Button variant="secondary" icon={<Square size={13} />} onClick={onStop}>
-              Dừng
-            </Button>
-          ) : (
-            <>
-              <AiLockHint locked={aiLock.locked}>
-                <Button variant="secondary" icon={<RotateCcw size={14} />} disabled={aiLock.locked || !!briefIssue(draft)} onClick={onRewrite}>
-                  Viết lại kịch bản
-                </Button>
-              </AiLockHint>
-              <AiLockHint locked={aiLock.locked}>
-                <Button variant="ai" icon={<ArrowRight size={15} />} disabled={aiLock.locked || !!issue} onClick={() => onNext(script)}>
-                  Tiếp: ghép prompt
-                </Button>
-              </AiLockHint>
-            </>
-          )}
-        </div>
-      </div>
-      {error && <p className="text-sm text-danger">{error}</p>}
-    </div>
-  )
-}
-
-/* ---------- Bước 3: Prompt & tạo ---------- */
-
-function PromptStep({
-  loggedIn,
-  draft,
-  setDraft,
-  pageIds,
-  busy,
-  error,
-  onReassemble,
-  onStop,
-}: WizardProps & {
-  pageIds: readonly string[]
-  busy: boolean
-  error: string | null
-  /** Có kịch bản (không tự viết) → nút "Ghép lại từ kịch bản". */
-  onReassemble: (() => void) | undefined
-  onStop: () => void
-}) {
-  const { aiLock, notify } = useApp()
-  const create = useCreateVideoJob()
-  const issue = promptIssue(draft.prompt)
-  const set = (patch: Partial<StudioDraft>) => setDraft((d) => ({ ...d, ...patch }))
-  const scriptProblem = !draft.manual && draft.script ? scriptIssue(draft.script, draft.durationSec) : null
-  const stale = promptStale(draft)
-
   const submit = () =>
-    create.mutate(createJobBody(draft, pageIds), {
+    create.mutate(manualJobBody(draft), {
       onSuccess: () => {
         notify('Đã gửi yêu cầu tạo video — video hiện ở Thư viện khi xong')
-        // Giữ khung / thời lượng / giọng cho video kế tiếp; xoá phần còn lại của nháp.
-        setDraft((d) => ({ ...EMPTY_DRAFT, aspect: d.aspect, durationSec: d.durationSec, format: d.format, voice: d.voice, music: d.music }))
+        setDraft((d) => ({ ...EMPTY_MANUAL, aspect: d.aspect, durationSec: d.durationSec }))
       },
     })
 
   return (
-    <div className="flex flex-col gap-4">
-      {draft.manual && (
-        <div className="flex flex-wrap items-center justify-between gap-2 rounded-md bg-slate-50 px-3 py-2 text-sm text-muted-foreground">
-          <span>Tự viết prompt: video tạo đúng prompt bên dưới, không lưu brief / kịch bản.</span>
-          <Button size="sm" variant="ghost" onClick={() => set({ manual: false, step: 1 })}>
-            Về Brief
+    <Card>
+      <CardHeader
+        title="Tự viết prompt"
+        subtitle="Gửi thẳng prompt tiếng Anh cho Muse, không qua brief / kịch bản"
+        action={
+          <Button size="sm" variant="ghost" icon={open ? <ChevronUp size={14} /> : <ChevronDown size={14} />} aria-expanded={open} onClick={() => setOpen((o) => !o)}>
+            {open ? 'Thu gọn' : 'Mở'}
           </Button>
-        </div>
-      )}
-      {draft.manual && (
-        <div className="flex flex-wrap gap-x-6 gap-y-3">
-          <Field label="Khung hình">
-            <Segmented options={ASPECT_OPTIONS} value={draft.aspect} onChange={(aspect) => set({ aspect })} />
+        }
+      />
+      {open && (
+        <div className="flex flex-col gap-4 p-4 pt-0">
+          <div className="flex flex-wrap gap-x-6 gap-y-3">
+            <Field label="Khung hình">
+              <Segmented options={ASPECT_OPTIONS} value={draft.aspect} onChange={(aspect) => set({ aspect })} />
+            </Field>
+            <Field label="Thời lượng">
+              <Segmented options={DURATION_OPTIONS} value={`${draft.durationSec}`} onChange={(d) => set({ durationSec: Number(d) as VideoDuration })} />
+            </Field>
+          </div>
+          <Field label="Prompt gửi Muse (tiếng Anh)" hint={`${draft.prompt.length}/${VIDEO_PROMPT_MAX}`}>
+            <Textarea
+              rows={8}
+              maxLength={VIDEO_PROMPT_MAX}
+              placeholder="Slow push-in on a glass serum bottle on white marble, soft morning light…"
+              value={draft.prompt}
+              onChange={(e) => set({ prompt: e.target.value })}
+              className="font-mono text-[13px]"
+            />
           </Field>
-          <Field label="Thời lượng">
-            <Segmented options={DURATION_OPTIONS} value={`${draft.durationSec}`} onChange={(d) => set({ durationSec: Number(d) as VideoDuration })} />
-          </Field>
-        </div>
-      )}
-      <Field label="Prompt gửi Muse (tiếng Anh)" hint={`${draft.prompt.length}/${VIDEO_PROMPT_MAX} — lời tiếng Việt trong ngoặc kép giữ nguyên văn`}>
-        <Textarea
-          rows={12}
-          maxLength={VIDEO_PROMPT_MAX}
-          placeholder="0.0–3.0 s: Close-up of a glass serum bottle on a vanity table, soft morning light…"
-          value={draft.prompt}
-          onChange={(e) => set({ prompt: e.target.value })}
-          className="font-mono text-[13px]"
-        />
-      </Field>
-      {stale && (
-        <p className="rounded-md bg-amber-50 px-3 py-2 text-sm text-amber-800">
-          Brief / kịch bản / ảnh đã đổi sau lần ghép prompt — bấm "Ghép lại từ kịch bản" trước khi tạo video.
-        </p>
-      )}
-      {draft.refs.length > 0 && (
-        <p className="text-xs text-muted-foreground">
-          Gửi kèm {draft.refs.length} ảnh tham khảo theo thứ tự Image 1…{draft.refs.length}
-          {draft.manual ? '' : ' (vai trò như bước Brief)'}.
-        </p>
-      )}
-      <div className="flex flex-wrap items-center justify-between gap-3 border-t border-border pt-4">
-        <div className="flex flex-wrap items-center gap-2">
-          {!draft.manual && (
-            <Button variant="ghost" icon={<ArrowLeft size={14} />} disabled={!draft.script} onClick={() => set({ step: 2 })}>
-              Kịch bản
-            </Button>
-          )}
-          {onReassemble &&
-            (busy ? (
-              <Button variant="secondary" icon={<Square size={13} />} onClick={onStop}>
-                Dừng
-              </Button>
-            ) : (
-              <AiLockHint locked={aiLock.locked}>
-                <Button variant="secondary" icon={<RotateCcw size={14} />} disabled={aiLock.locked || !!scriptProblem} onClick={onReassemble}>
-                  Ghép lại từ kịch bản
+          <Field label={`Ảnh tham khảo (tối đa ${VIDEO_REFERENCE_MAX})`} hint="Gửi theo thứ tự Image 1, Image 2…">
+            <div className="flex flex-wrap items-start gap-3">
+              {draft.refs.map((r, i) => (
+                <div key={r.assetId} className="relative h-20 w-20 overflow-hidden rounded-md border border-border bg-slate-50">
+                  <img src={r.url} alt={`Ảnh ${i + 1}`} className="h-full w-full object-cover" />
+                  <span className="absolute left-1 top-1 rounded bg-white/90 px-1 text-[11px] font-medium">{i + 1}</span>
+                  <button
+                    type="button"
+                    aria-label="Bỏ ảnh"
+                    className="absolute right-1 top-1 rounded-full bg-white/90 p-0.5 text-muted-foreground shadow hover:text-danger"
+                    onClick={() => set({ refs: draft.refs.filter((x) => x.assetId !== r.assetId) })}
+                  >
+                    <X size={12} />
+                  </button>
+                </div>
+              ))}
+              {canAddReference(draft.refs.length) && (
+                <Button icon={<ImagePlus size={15} />} disabled={upload.isPending} onClick={() => fileInput.current?.click()}>
+                  {upload.isPending ? 'Đang tải…' : 'Thêm ảnh'}
                 </Button>
-              </AiLockHint>
-            ))}
-          {busy && <span className="text-sm text-muted-foreground">AI đang ghép prompt…</span>}
+              )}
+              <input ref={fileInput} type="file" accept={IMAGE_ACCEPT} multiple hidden onChange={(e) => void onFiles(e)} />
+            </div>
+            {uploadError && <p className="mt-1 text-sm text-danger">{uploadError}</p>}
+          </Field>
+          <div className="flex flex-wrap items-center justify-between gap-3 border-t border-border pt-4">
+            <span className="text-xs text-muted-foreground">Muse thường mất vài phút cho một video.</span>
+            <Button variant="primary" icon={<Clapperboard size={15} />} disabled={!loggedIn || !!issue || create.isPending || upload.isPending} onClick={submit}>
+              {create.isPending ? 'Đang gửi…' : 'Tạo video'}
+            </Button>
+          </div>
+          {!loggedIn && <p className="text-sm text-muted-foreground">Đăng nhập Muse ở thẻ bên trên để tạo video.</p>}
+          {loggedIn && draft.prompt.trim() && issue && <p className="text-sm text-muted-foreground">{issue}</p>}
+          {create.error ? <p className="text-sm text-danger">{composerErrorMessage(create.error)}</p> : null}
         </div>
-        <Button
-          variant="primary"
-          icon={<Clapperboard size={15} />}
-          disabled={!loggedIn || !!issue || !!scriptProblem || stale || busy || create.isPending}
-          onClick={submit}
-        >
-          {create.isPending ? 'Đang gửi…' : 'Tạo video'}
-        </Button>
-      </div>
-      <p className="text-xs text-muted-foreground">Muse thường mất vài phút cho một video. Bạn có thể rời màn này, video vẫn được tạo.</p>
-      {!loggedIn && <p className="text-sm text-muted-foreground">Đăng nhập Muse ở thẻ bên trên để tạo video.</p>}
-      {loggedIn && draft.prompt.trim() && issue && <p className="text-sm text-muted-foreground">{issue}</p>}
-      {scriptProblem && <p className="text-sm text-danger">Kịch bản: {scriptProblem}</p>}
-      {error && <p className="text-sm text-danger">{error}</p>}
-      {create.error ? <p className="text-sm text-danger">{composerErrorMessage(create.error)}</p> : null}
-    </div>
+      )}
+    </Card>
   )
 }
 
 /* ---------- Thư viện ---------- */
 
-function LibraryCard({ loggedIn, onReuse }: { loggedIn: boolean; onReuse: (job: VideoJobDto) => void }) {
+function LibraryCard({ loggedIn }: { loggedIn: boolean }) {
   const jobs = useVideoJobs()
+  const projects = useVideoProjects()
   const remove = useDeleteVideoJob()
   const recreate = useCreateVideoJob()
+  const reuse = useCreateVideoProject()
+  const navigate = useNavigate()
   const { notify } = useApp()
   const [confirming, setConfirming] = useState<VideoJobDto | null>(null)
-  const [recreating, setRecreating] = useState<string | null>(null)
+  const [acting, setActing] = useState<string | null>(null)
   const items = jobs.data?.jobs ?? []
 
   const doRecreate = (job: VideoJobDto) => {
-    setRecreating(job.id)
+    setActing(job.id)
+    reuse.reset()
     recreate.mutate(recreateJobBody(job), {
       onSuccess: () => notify('Đã gửi tạo lại video — video mới hiện ở đầu Thư viện'),
     })
+  }
+  const doReuse = (job: VideoJobDto) => {
+    setActing(job.id)
+    recreate.reset()
+    reuse.mutate({ fromJobId: job.id }, { onSuccess: (project) => navigate(projectPath(project.id)) })
   }
 
   const doDelete = () => {
@@ -874,6 +442,12 @@ function LibraryCard({ loggedIn, onReuse }: { loggedIn: boolean; onReuse: (job: 
         notify('Đã xoá video')
       },
     })
+  }
+
+  const actError = (job: VideoJobDto) => {
+    if (acting !== job.id) return null
+    const err = recreate.error ?? reuse.error
+    return err ? composerErrorMessage(err) : null
   }
 
   return (
@@ -905,10 +479,13 @@ function LibraryCard({ loggedIn, onReuse }: { loggedIn: boolean; onReuse: (job: 
               <JobCard
                 key={job.id}
                 job={job}
+                projectName={jobProjectName(job, projects.data?.projects)}
                 canRecreate={loggedIn && !recreate.isPending}
-                recreateError={recreating === job.id && recreate.error ? composerErrorMessage(recreate.error) : null}
+                reusing={reuse.isPending}
+                error={actError(job)}
                 onRecreate={() => doRecreate(job)}
-                onReuse={() => onReuse(job)}
+                onReuse={() => doReuse(job)}
+                onOpenProject={() => job.projectId && navigate(projectPath(job.projectId))}
                 onDelete={() => setConfirming(job)}
               />
             ))}
@@ -937,78 +514,5 @@ function LibraryCard({ loggedIn, onReuse }: { loggedIn: boolean; onReuse: (job: 
         {remove.error ? <p className="mt-2 text-sm text-danger">{errorMessageOf(remove.error)}</p> : null}
       </Modal>
     </Card>
-  )
-}
-
-function JobCard({
-  job,
-  canRecreate,
-  recreateError,
-  onRecreate,
-  onReuse,
-  onDelete,
-}: {
-  job: VideoJobDto
-  canRecreate: boolean
-  recreateError: string | null
-  onRecreate: () => void
-  onReuse: () => void
-  onDelete: () => void
-}) {
-  const created = new Date(job.createdAt).toLocaleString('vi-VN', { dateStyle: 'short', timeStyle: 'short' })
-  return (
-    <li className="flex min-w-0 flex-col gap-2 rounded-lg border border-border p-3">
-      <div className="flex items-center justify-between gap-2">
-        <Chip tone={JOB_STATUS_TONE[job.status]}>{JOB_STATUS_LABEL[job.status]}</Chip>
-        <span className="text-xs text-muted-foreground">{created}</span>
-      </div>
-      {job.status === 'done' && job.videos.length > 0 ? (
-        job.videos.map((v, i) => (
-          <div key={v.url} className="flex flex-col gap-1">
-            <video controls preload="metadata" src={v.url} className="max-h-80 w-full rounded-md bg-black" />
-            <div className="flex items-center justify-between gap-2 text-xs text-muted-foreground">
-              <span>{formatBytes(v.bytes)}</span>
-              <a
-                href={videoDownloadUrl(v.url)}
-                download={videoFileName(job, i, v.format)}
-                className="inline-flex items-center gap-1 font-medium text-primary hover:underline"
-              >
-                <Download size={13} /> Tải về
-              </a>
-            </div>
-          </div>
-        ))
-      ) : (
-        <div className="flex h-32 items-center justify-center rounded-md bg-slate-50 px-3 text-center text-sm text-muted-foreground">
-          {job.status === 'failed'
-            ? errorMessageOf({ code: job.errorCode ?? 'VIDEO_FAILED' })
-            : job.status === 'running'
-              ? 'Muse đang tạo video… thường mất vài phút'
-              : 'Đang chờ tới lượt…'}
-        </div>
-      )}
-      {job.script ? <p className="text-sm font-medium">{job.script.title}</p> : null}
-      {job.idea ? <p className="line-clamp-2 text-sm">{job.idea}</p> : null}
-      <p className="line-clamp-2 text-xs text-muted-foreground" title={job.prompt}>
-        {job.prompt}
-      </p>
-      <span className="text-xs text-muted-foreground">{jobMeta(job)}</span>
-      <div className="flex flex-wrap items-center justify-end gap-1">
-        {!isActiveJob(job) && (
-          <Button size="sm" variant="ghost" icon={<RefreshCw size={13} />} disabled={!canRecreate} onClick={onRecreate} title="Tạo video mới cùng prompt, ảnh, brief, kịch bản">
-            Tạo lại
-          </Button>
-        )}
-        {canReuseScript(job) && (
-          <Button size="sm" variant="ghost" icon={<FilePenLine size={13} />} onClick={onReuse} title="Nạp brief + kịch bản vào bước 2 để sửa">
-            Dùng lại kịch bản
-          </Button>
-        )}
-        <Button size="sm" variant="ghost" icon={<Trash2 size={13} />} disabled={job.status === 'running'} onClick={onDelete} aria-label="Xoá video">
-          Xoá
-        </Button>
-      </div>
-      {recreateError && <p className="text-sm text-danger">{recreateError}</p>}
-    </li>
   )
 }

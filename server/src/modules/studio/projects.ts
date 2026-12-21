@@ -1,0 +1,632 @@
+// Dự án video (Story 10.3, AD-25): mỗi video là một dự án lưu trên server (`video_projects`) đi qua các bước Brief →
+// Cốt truyện → Kịch bản → Prompt → "Tạo nhanh 1 lần". Phần chạy trong request (không worker):
+// - CRUD + lưu tự động (`PATCH` bản nháp lỏng, `revision` lệch → 409 `VERSION_CONFLICT`).
+// - Duyệt = lưu dấu nội dung (`stepFingerprint`): `approved.*` chỉ đúng khi dấu đã duyệt bằng dấu hiện tại. Bước sau ghi
+//   dấu bước trước lúc viết (`*_based_on`); lệch = "Bước trước đã đổi" (`stale.*`). "Giữ nguyên" chỉ đặt lại dấu, không
+//   gọi AI. Không tự xoá, không tự viết lại.
+// - AI viết cốt truyện (`studio_story`), kịch bản (`studio_script`), ghép prompt (`studio_prompt`); có góp ý + đã có bản →
+//   sửa theo góp ý. Kiểm `revision` trước khi gọi AI và ghi bằng `UPDATE … WHERE revision = $r` — có bản lưu khác xen giữa
+//   → 409, kết quả AI bị bỏ (`ai_usage` vẫn ghi). Bản cũ + bản AI vào lịch sử phiên bản (≤ 10, mới nhất trước).
+// - Dựng dự án từ video 10.2 cũ (`fromJobId`), tạo video từ dự án (`createProjectVideoJob` → luồng `createVideoJob`).
+// jsonb luôn đọc lại qua schema: dòng hỏng → brief nháp mặc định, cốt truyện / kịch bản null, phiên bản hỏng bị bỏ (không
+// 500). Không log nội dung brief / cốt truyện / kịch bản / góp ý / prompt.
+import { randomUUID } from 'node:crypto'
+import {
+  VIDEO_BRIEF_DRAFT_DEFAULT,
+  VIDEO_CAST_KEYS,
+  VIDEO_PROJECT_UNTITLED,
+  VIDEO_PROJECTS_LIST_MAX,
+  VIDEO_PROMPT_MAX,
+  VIDEO_PROMPT_MIN,
+  VIDEO_STORY_BEAT_MAX,
+  VIDEO_STORY_LOGLINE_MAX,
+  VIDEO_STORY_TITLE_MAX,
+  VIDEO_VERSIONS_MAX,
+  VideoBrief,
+  VideoBriefDraft,
+  VideoScript,
+  VideoScriptDraft,
+  VideoScriptVersion,
+  VideoStory,
+  VideoStoryDraft,
+  VideoStoryVersion,
+  normalizeScript,
+  scriptIssues,
+  stepFingerprint,
+  withSpeakersOnScreen,
+  type ApproveVideoProjectRequest,
+  type BrandProfileDto,
+  type CreateVideoProjectRequest,
+  type KeepVideoProjectRequest,
+  type PatchVideoProjectRequest,
+  type RestoreVersionRequest,
+  type VideoAiRequest,
+  type VideoCastMember,
+  type VideoJobDto,
+  type VideoProjectDto,
+  type VideoProjectStep,
+  type VideoProjectSummary,
+  type VideoSceneDraft,
+  type VideoVersionSource,
+} from '@ottm/shared'
+import { and, desc, eq } from 'drizzle-orm'
+import type { ZodError } from 'zod'
+import type { DbExecutor } from '../../platform/db/index.ts'
+import { AppError } from '../../platform/errors/index.ts'
+import {
+  assembleMusePrompt,
+  buildVideoScenesPrompt,
+  buildVideoScriptPrompt,
+  buildVideoStoryPrompt,
+  generateText,
+  parseVideoScenesOutput,
+  parseVideoScriptOutput,
+  parseVideoStoryOutput,
+  type VideoBrand,
+} from '../ai/index.ts'
+import { commonBrandProfile, uploadedImagesById } from '../content/index.ts'
+import { videoJobs, videoProjects, type StoredApprovals, type VideoProjectRow } from './schema.ts'
+import { createVideoJob, type StudioDeps, type StudioPromptDeps } from './service.ts'
+
+/* ---------- Đọc dòng + dấu bước ---------- */
+
+/** jsonb đọc lại qua schema — dữ liệu cũ / hỏng → null, không ném. */
+function parseStored<T>(schema: { safeParse(v: unknown): { success: true; data: T } | { success: false } }, value: unknown): T | null {
+  if (value === null || value === undefined) return null
+  const parsed = schema.safeParse(value)
+  return parsed.success ? parsed.data : null
+}
+
+/** Danh sách phiên bản: phần tử hỏng bị bỏ. */
+function parseVersions<T>(schema: { safeParse(v: unknown): { success: true; data: T } | { success: false } }, value: unknown): T[] {
+  if (!Array.isArray(value)) return []
+  return value.map((v) => parseStored(schema, v)).filter((v): v is T => v !== null)
+}
+
+type StoryDraft = ReturnType<typeof VideoStoryDraft.parse>
+type ScriptDraft = ReturnType<typeof VideoScriptDraft.parse>
+type BriefDraft = ReturnType<typeof VideoBriefDraft.parse>
+type StoryVersion = ReturnType<typeof VideoStoryVersion.parse>
+type ScriptVersion = ReturnType<typeof VideoScriptVersion.parse>
+
+interface Fingerprints {
+  brief: string
+  story: string
+  script: string
+}
+
+/** Dấu từng bước: `brief`, `{brief, story}`, `{brief, story, script}`. */
+function fingerprintsOf(brief: BriefDraft, story: StoryDraft | null, script: ScriptDraft | null): Fingerprints {
+  return {
+    brief: stepFingerprint(brief),
+    story: stepFingerprint({ brief, story }),
+    script: stepFingerprint({ brief, story, script }),
+  }
+}
+
+interface ProjectState {
+  row: VideoProjectRow
+  brief: BriefDraft
+  story: StoryDraft | null
+  script: ScriptDraft | null
+  storyVersions: StoryVersion[]
+  scriptVersions: ScriptVersion[]
+  approvals: StoredApprovals
+  fp: Fingerprints
+  approved: VideoProjectDto['approved']
+  stale: VideoProjectDto['stale']
+}
+
+function approvalsOf(value: unknown): StoredApprovals {
+  const out: StoredApprovals = {}
+  if (!value || typeof value !== 'object') return out
+  const v = value as Record<string, unknown>
+  for (const k of ['brief', 'story', 'script'] as const) if (typeof v[k] === 'string') out[k] = v[k]
+  return out
+}
+
+function stateOf(row: VideoProjectRow): ProjectState {
+  const brief = parseStored(VideoBriefDraft, row.brief) ?? VIDEO_BRIEF_DRAFT_DEFAULT
+  const story = parseStored(VideoStoryDraft, row.story)
+  const script = parseStored(VideoScriptDraft, row.script)
+  const approvals = approvalsOf(row.approvals)
+  const fp = fingerprintsOf(brief, story, script)
+  return {
+    row,
+    brief,
+    story,
+    script,
+    storyVersions: parseVersions(VideoStoryVersion, row.storyVersions),
+    scriptVersions: parseVersions(VideoScriptVersion, row.scriptVersions),
+    approvals,
+    fp,
+    approved: {
+      brief: approvals.brief === fp.brief,
+      story: story !== null && approvals.story === fp.story,
+      script: script !== null && approvals.script === fp.script,
+    },
+    stale: {
+      story: story !== null && row.storyBasedOn !== fp.brief,
+      script: script !== null && row.scriptBasedOn !== fp.story,
+      prompt: row.prompt !== null && row.promptBasedOn !== fp.script,
+    },
+  }
+}
+
+const titleOf = (brief: BriefDraft, story: StoryDraft | null) => story?.title.trim() || brief.productName.trim() || VIDEO_PROJECT_UNTITLED
+
+function toDto(state: ProjectState, images: ReadonlyMap<string, { url: string }>): VideoProjectDto {
+  const { row } = state
+  return {
+    id: row.id,
+    title: titleOf(state.brief, state.story),
+    brief: state.brief,
+    story: state.story,
+    script: state.script,
+    prompt: row.prompt,
+    promptManual: row.promptManual,
+    references: state.brief.references.map((r) => ({ assetId: r.assetId, url: images.get(r.assetId)?.url ?? null })),
+    revision: row.revision,
+    approved: state.approved,
+    stale: state.stale,
+    storyVersions: state.storyVersions,
+    scriptVersions: state.scriptVersions,
+    createdAt: row.createdAt.toISOString(),
+    updatedAt: row.updatedAt.toISOString(),
+  }
+}
+
+async function dtoOf(db: DbExecutor, row: VideoProjectRow): Promise<VideoProjectDto> {
+  const state = stateOf(row)
+  const images = await uploadedImagesById(
+    db,
+    state.brief.references.map((r) => r.assetId),
+  )
+  return toDto(state, images)
+}
+
+/* ---------- Lỗi ---------- */
+
+const notFound = () => new AppError('NOT_FOUND', 404, { message: 'Dự án không còn' })
+const conflict = () => new AppError('VERSION_CONFLICT', 409, { message: 'Dự án vừa đổi ở nơi khác — tải lại' })
+const invalid = (path: (string | number)[], message: string) => new AppError('VALIDATION_FAILED', 400, { message, details: [{ path, message }] })
+const invalidMany = (details: { path: (string | number)[]; message: string }[]) =>
+  new AppError('VALIDATION_FAILED', 400, { message: details[0]?.message ?? 'Dữ liệu chưa hợp lệ', details })
+/** Lỗi schema chặt của một bước → 400 có path dưới tên bước. */
+const stepInvalid = (step: string, err: ZodError) =>
+  invalidMany(err.issues.map((i) => ({ path: [step, ...i.path.filter((p): p is string | number => typeof p !== 'symbol')], message: i.message })))
+const aiEmpty = (what: string) => new AppError('AI_PROVIDER_ERROR', 502, { message: `AI chưa ${what} được, thử lại.` })
+
+/* ---------- Ghi ---------- */
+
+export interface ProjectDeps {
+  db: DbExecutor
+  now?: (() => Date) | undefined
+}
+
+async function loadRow(db: DbExecutor, id: string): Promise<VideoProjectRow> {
+  const [row] = await db.select().from(videoProjects).where(eq(videoProjects.id, id))
+  if (!row) throw notFound()
+  return row
+}
+
+async function loadState(db: DbExecutor, id: string, revision: number): Promise<ProjectState> {
+  const row = await loadRow(db, id)
+  if (row.revision !== revision) throw conflict()
+  return stateOf(row)
+}
+
+type ProjectValues = Partial<Omit<typeof videoProjects.$inferInsert, 'id' | 'revision' | 'createdAt' | 'updatedAt'>>
+
+/** `UPDATE … WHERE revision = $r` (+1); có bản lưu khác xen giữa → 409. */
+async function writeRow(deps: ProjectDeps, row: VideoProjectRow, values: ProjectValues): Promise<VideoProjectDto> {
+  const [updated] = await deps.db
+    .update(videoProjects)
+    .set({ ...values, revision: row.revision + 1, updatedAt: deps.now?.() ?? new Date() })
+    .where(and(eq(videoProjects.id, row.id), eq(videoProjects.revision, row.revision)))
+    .returning()
+  if (!updated) throw conflict()
+  return dtoOf(deps.db, updated)
+}
+
+/**
+ * Thêm phiên bản (mới nhất trước, ≤ `VIDEO_VERSIONS_MAX`): bản hiện tại vào trước nếu khác bản mới nhất (`manual` — đã
+ * sửa tay so với bản đó), rồi bản mới (`added`) nếu khác bản vừa thêm.
+ */
+function pushVersions<C>(
+  versions: readonly { id: string; at: string; source: VideoVersionSource; feedback: string; content: C }[],
+  current: C | null,
+  added: { source: VideoVersionSource; feedback: string; content: C },
+  now: Date,
+) {
+  const list = [...versions]
+  const same = (a: C, b: C | undefined) => b !== undefined && stepFingerprint(a) === stepFingerprint(b)
+  const at = now.toISOString()
+  if (current !== null && !same(current, list[0]?.content)) list.unshift({ id: randomUUID(), at, source: 'manual', feedback: '', content: current })
+  if (!same(added.content, list[0]?.content)) list.unshift({ id: randomUUID(), at, ...added })
+  return list.slice(0, VIDEO_VERSIONS_MAX)
+}
+
+const withoutApproval = (approvals: StoredApprovals, step: keyof StoredApprovals): StoredApprovals => {
+  const next = { ...approvals }
+  delete next[step]
+  return next
+}
+
+/* ---------- Danh sách / tạo / xem / xoá ---------- */
+
+/** Bước xa nhất đã tới. */
+function furthestStep(row: Pick<VideoProjectRow, 'story' | 'script' | 'prompt'>): VideoProjectStep {
+  if (row.prompt !== null) return 'video'
+  if (row.script !== null) return 'script'
+  if (row.story !== null) return 'story'
+  return 'brief'
+}
+
+/** `VIDEO_PROJECTS_LIST_MAX` dự án mới sửa gần nhất. */
+export async function listVideoProjects(db: DbExecutor): Promise<VideoProjectSummary[]> {
+  const rows = await db
+    .select({
+      id: videoProjects.id,
+      brief: videoProjects.brief,
+      story: videoProjects.story,
+      script: videoProjects.script,
+      prompt: videoProjects.prompt,
+      updatedAt: videoProjects.updatedAt,
+    })
+    .from(videoProjects)
+    .orderBy(desc(videoProjects.updatedAt), desc(videoProjects.id))
+    .limit(VIDEO_PROJECTS_LIST_MAX)
+  return rows.map((r) => {
+    const brief = parseStored(VideoBriefDraft, r.brief) ?? VIDEO_BRIEF_DRAFT_DEFAULT
+    const story = parseStored(VideoStoryDraft, r.story)
+    return {
+      id: r.id,
+      title: titleOf(brief, story),
+      productName: brief.productName.trim(),
+      step: furthestStep({ story, script: parseStored(VideoScriptDraft, r.script), prompt: r.prompt }),
+      updatedAt: r.updatedAt.toISOString(),
+    }
+  })
+}
+
+export async function getVideoProject(db: DbExecutor, id: string): Promise<VideoProjectDto> {
+  return dtoOf(db, await loadRow(db, id))
+}
+
+const cutText = (text: string, max: number) => {
+  const t = text.replace(/\s+/g, ' ').trim()
+  if (t.length <= max) return t
+  const cut = t.slice(0, max)
+  const space = cut.lastIndexOf(' ')
+  return (space > max / 2 ? cut.slice(0, space) : cut).trim()
+}
+
+/**
+ * Dựng dự án từ video 10.2 có brief + kịch bản: cốt truyện dựng tay (tiêu đề kịch bản, ý chính / nhịp = ý tưởng, một vai
+ * "Nhân vật" từ gợi ý nhân vật). `dialogue` + có vai → cảnh có lời gán `speaker='c1'`, `onScreen=['c1']`. Không chuẩn hoá
+ * kịch bản (cảnh 1,5 giây cũ để `scriptIssues` báo cho chủ shop sửa). Chưa bước nào duyệt; không bước nào "đã đổi".
+ */
+function fromJob(job: { brief: unknown; script: unknown }): { brief: BriefDraft; story: StoryDraft; script: ScriptDraft } {
+  const brief = parseStored(VideoBrief, job.brief)
+  const script = parseStored(VideoScript, job.script)
+  if (!brief || !script) throw invalid(['fromJobId'], 'Video này không có kịch bản để dùng lại')
+  const cast: VideoCastMember[] = brief.character
+    ? [{ key: VIDEO_CAST_KEYS[0], name: 'Nhân vật', role: 'người dẫn', look: brief.character, voice: '' }]
+    : []
+  const story = VideoStoryDraft.parse({
+    title: cutText(script.title, VIDEO_STORY_TITLE_MAX),
+    logline: cutText(brief.idea, VIDEO_STORY_LOGLINE_MAX),
+    beats: [cutText(brief.idea, VIDEO_STORY_BEAT_MAX)],
+    cast,
+  })
+  const speak = (s: VideoSceneDraft): VideoSceneDraft =>
+    brief.voice === 'dialogue' && cast.length && s.line.trim() ? { ...s, speaker: 'c1', onScreen: ['c1'] } : s
+  return {
+    brief: VideoBriefDraft.parse(brief),
+    story,
+    script: VideoScriptDraft.parse({ ...script, hookOptions: script.hookOptions.map(speak), scenes: script.scenes.map(speak) }),
+  }
+}
+
+/** `{brief?}` → dự án với brief nháp; `{fromJobId}` → dự án từ video cũ (job không brief / kịch bản → 400 `fromJobId`). */
+export async function createVideoProject(deps: ProjectDeps, input: CreateVideoProjectRequest): Promise<VideoProjectDto> {
+  const now = deps.now?.() ?? new Date()
+  let values: typeof videoProjects.$inferInsert
+  if ('fromJobId' in input) {
+    const [job] = await deps.db.select({ brief: videoJobs.brief, script: videoJobs.script }).from(videoJobs).where(eq(videoJobs.id, input.fromJobId))
+    if (!job) throw invalid(['fromJobId'], 'Video không còn')
+    const { brief, story, script } = fromJob(job)
+    const fp = fingerprintsOf(brief, story, script)
+    values = { brief, story, storyBasedOn: fp.brief, script, scriptBasedOn: fp.story, createdAt: now, updatedAt: now }
+  } else {
+    const brief = input.brief ? VideoBriefDraft.parse(input.brief) : VIDEO_BRIEF_DRAFT_DEFAULT
+    values = { brief, createdAt: now, updatedAt: now }
+  }
+  const [row] = await deps.db.insert(videoProjects).values(values).returning()
+  return dtoOf(deps.db, row!)
+}
+
+/** Xoá dự án; video đã tạo giữ lại (`project_id` → null). Không có → 404. */
+export async function deleteVideoProject(db: DbExecutor, id: string): Promise<void> {
+  const deleted = await db.delete(videoProjects).where(eq(videoProjects.id, id)).returning({ id: videoProjects.id })
+  if (!deleted.length) throw notFound()
+}
+
+/* ---------- Lưu tự động / duyệt / giữ nguyên / phiên bản ---------- */
+
+/**
+ * Lưu tự động (bản nháp lỏng). `story` / `script` / `prompt` gửi lên khi bước đó chưa có (tự viết thay AI) → `*_based_on`
+ * = dấu hiện tại của bước trước. Gửi `prompt` → `prompt_manual`. `dialogue`: người nói tự vào `onScreen`.
+ */
+export async function patchVideoProject(
+  deps: ProjectDeps,
+  id: string,
+  input: PatchVideoProjectRequest,
+): Promise<VideoProjectDto> {
+  const state = await loadState(deps.db, id, input.revision)
+  const brief = input.brief ? VideoBriefDraft.parse(input.brief) : state.brief
+  const story = input.story ? VideoStoryDraft.parse(input.story) : state.story
+  const script = input.script ? withSpeakersOnScreen(VideoScriptDraft.parse(input.script), brief.voice) : state.script
+  const fp = fingerprintsOf(brief, story, script)
+  const values: ProjectValues = {}
+  if (input.brief) values.brief = brief
+  if (input.story) {
+    values.story = story
+    if (state.story === null) values.storyBasedOn = fp.brief
+  }
+  if (input.script) {
+    values.script = script
+    if (state.script === null) values.scriptBasedOn = fp.story
+  }
+  if (input.prompt !== undefined) {
+    values.prompt = input.prompt
+    values.promptManual = true
+    if (state.row.prompt === null) values.promptBasedOn = fp.script
+  }
+  return writeRow(deps, state.row, values)
+}
+
+/** Kịch bản nháp → bản chặt để duyệt: chuẩn hoá mốc giây, thiếu phương án mở đầu thì lấy cảnh 1, người nói vào `onScreen`. */
+function strictScript(brief: BriefDraft, script: ScriptDraft): ScriptDraft {
+  const normalized = normalizeScript(script, brief.durationSec)
+  const hooks = normalized.hookOptions.length || !normalized.scenes.length ? normalized.hookOptions : [normalized.scenes[0]!]
+  return withSpeakersOnScreen({ ...normalized, hookOptions: hooks }, brief.voice)
+}
+
+/**
+ * Duyệt một bước. Kiểm theo thứ tự: các bước trước đã duyệt và không "đã đổi" → bước này parse chặt → (kịch bản) chuẩn
+ * hoá rồi không còn lỗi chặn. Sai → 400 `VALIDATION_FAILED` có path / câu. Đúng → lưu bản đã chuẩn hoá + dấu hiện tại.
+ */
+export async function approveVideoProject(deps: ProjectDeps, id: string, input: ApproveVideoProjectRequest): Promise<VideoProjectDto> {
+  const state = await loadState(deps.db, id, input.revision)
+  const { step } = input
+  if (step !== 'brief' && !state.approved.brief) throw invalid(['brief'], 'Duyệt brief trước')
+  if (step === 'script') {
+    if (!state.approved.story) throw invalid(['story'], 'Duyệt cốt truyện trước')
+    if (state.stale.story) throw invalid(['story'], 'Brief đã đổi — Viết lại hoặc Giữ nguyên cốt truyện trước')
+  }
+  let { brief, story, script } = state
+  if (step === 'brief') {
+    const parsed = VideoBrief.safeParse(state.brief)
+    if (!parsed.success) throw stepInvalid('brief', parsed.error)
+    brief = VideoBriefDraft.parse(parsed.data)
+  } else if (step === 'story') {
+    if (!state.story) throw invalid(['story'], 'Chưa có cốt truyện')
+    const parsed = VideoStory.safeParse(state.story)
+    if (!parsed.success) throw stepInvalid('story', parsed.error)
+    story = VideoStoryDraft.parse(parsed.data)
+  } else {
+    if (!state.script) throw invalid(['script'], 'Chưa có kịch bản')
+    const parsed = VideoScript.safeParse(strictScript(state.brief, state.script))
+    if (!parsed.success) throw stepInvalid('script', parsed.error)
+    const issues = scriptIssues(state.brief, state.story, parsed.data)
+    if (issues.blocking.length) throw invalidMany(issues.blocking.map((message) => ({ path: ['script'], message })))
+    script = VideoScriptDraft.parse(parsed.data)
+  }
+  const fp = fingerprintsOf(brief, story, script)
+  const values: ProjectValues = { approvals: { ...state.approvals, [step]: fp[step] } }
+  if (step === 'brief') values.brief = brief
+  if (step === 'story') values.story = story
+  if (step === 'script') values.script = script
+  return writeRow(deps, state.row, values)
+}
+
+/** "Giữ nguyên": bước này lấy dấu hiện tại của bước trước làm gốc → hết "Bước trước đã đổi". Không gọi AI. */
+export async function keepVideoProject(deps: ProjectDeps, id: string, input: KeepVideoProjectRequest): Promise<VideoProjectDto> {
+  const state = await loadState(deps.db, id, input.revision)
+  switch (input.step) {
+    case 'story':
+      if (!state.story) throw invalid(['story'], 'Chưa có cốt truyện')
+      return writeRow(deps, state.row, { storyBasedOn: state.fp.brief })
+    case 'script':
+      if (!state.script) throw invalid(['script'], 'Chưa có kịch bản')
+      return writeRow(deps, state.row, { scriptBasedOn: state.fp.story })
+    default:
+      if (state.row.prompt === null) throw invalid(['prompt'], 'Chưa có prompt')
+      return writeRow(deps, state.row, { promptBasedOn: state.fp.script })
+  }
+}
+
+/** Lấy một phiên bản ra làm hiện tại (ghi lịch sử `restore`) và bỏ duyệt bước đó. Không có phiên bản → 404. */
+export async function restoreVideoProjectVersion(deps: ProjectDeps, id: string, input: RestoreVersionRequest): Promise<VideoProjectDto> {
+  const state = await loadState(deps.db, id, input.revision)
+  const now = deps.now?.() ?? new Date()
+  if (input.kind === 'story') {
+    const version = state.storyVersions.find((v) => v.id === input.versionId)
+    if (!version) throw new AppError('NOT_FOUND', 404, { message: 'Phiên bản không còn' })
+    return writeRow(deps, state.row, {
+      story: version.content,
+      ...(state.story === null ? { storyBasedOn: state.fp.brief } : {}),
+      storyVersions: pushVersions(state.storyVersions, state.story, { source: 'restore', feedback: '', content: version.content }, now),
+      approvals: withoutApproval(state.approvals, 'story'),
+    })
+  }
+  const version = state.scriptVersions.find((v) => v.id === input.versionId)
+  if (!version) throw new AppError('NOT_FOUND', 404, { message: 'Phiên bản không còn' })
+  return writeRow(deps, state.row, {
+    script: version.content,
+    ...(state.script === null ? { scriptBasedOn: state.fp.story } : {}),
+    scriptVersions: pushVersions(state.scriptVersions, state.script, { source: 'restore', feedback: '', content: version.content }, now),
+    approvals: withoutApproval(state.approvals, 'script'),
+  })
+}
+
+/* ---------- AI: cốt truyện / kịch bản / prompt ---------- */
+
+export type ProjectAiDeps = StudioPromptDeps
+
+/** Hồ sơ thương hiệu chung → phần prompt video dùng (không giá — không in giá lên video). */
+function videoBrandOf(brand: BrandProfileDto | null): VideoBrand | null {
+  if (!brand) return null
+  return {
+    name: brand.name,
+    industry: brand.industry,
+    audience: brand.audience,
+    tones: brand.tones,
+    colors: brand.colors,
+    products: brand.products.map((p) => ({ name: p.name })),
+    bannedWords: brand.bannedWords,
+  }
+}
+
+/** Brief đã duyệt → bản chặt (đã duyệt nên luôn qua; dữ liệu lạ → 400 path brief). */
+function approvedBrief(state: ProjectState): VideoBrief {
+  const parsed = VideoBrief.safeParse(state.brief)
+  if (!parsed.success) throw stepInvalid('brief', parsed.error)
+  return parsed.data
+}
+
+const feedbackOf = (input: VideoAiRequest) => input.feedback?.trim() ?? ''
+
+/**
+ * AI viết cốt truyện (`studio_story`). Cần brief đã duyệt. Có góp ý và đã có cốt truyện → sửa theo góp ý; ngược lại viết
+ * mới. Bản cũ + bản AI vào lịch sử; ghi cốt truyện, `story_based_on` = dấu brief, bỏ duyệt cốt truyện.
+ */
+export async function writeProjectStory(deps: ProjectAiDeps, id: string, input: VideoAiRequest, signal: AbortSignal): Promise<VideoProjectDto> {
+  const state = await loadState(deps.db, id, input.revision)
+  if (!state.approved.brief) throw invalid(['brief'], 'Duyệt brief trước khi viết cốt truyện')
+  const brief = approvedBrief(state)
+  const feedback = feedbackOf(input)
+  const revise = feedback && state.story ? { current: state.story, feedback } : undefined
+  const brand = videoBrandOf(await commonBrandProfile(deps.db, brief.pageIds))
+  const prompt = buildVideoStoryPrompt({ brief, brand, revise })
+  const res = await generateText(deps, {
+    feature: 'studio_story',
+    instructions: prompt.instructions,
+    input: prompt.input,
+    maxOutputTokens: prompt.maxOutputTokens,
+    jsonSchema: prompt.jsonSchema,
+    signal,
+  })
+  const story = parseVideoStoryOutput(res.text, brief)
+  if (!story) throw aiEmpty('viết được cốt truyện')
+  const content = VideoStoryDraft.parse(story)
+  const now = deps.now?.() ?? new Date()
+  return writeRow({ db: deps.db, now: deps.now }, state.row, {
+    story: content,
+    storyBasedOn: state.fp.brief,
+    storyVersions: pushVersions(state.storyVersions, state.story, { source: revise ? 'revise' : 'ai', feedback: revise ? feedback : '', content }, now),
+    approvals: withoutApproval(state.approvals, 'story'),
+  })
+}
+
+/**
+ * AI viết kịch bản (`studio_script`). Cần cốt truyện đã duyệt và không "đã đổi". Đầu ra qua `normalizeScript`,
+ * `spellNumbersVi` cho mọi lời, người nói vào `onScreen` (`parseVideoScriptOutput`). Lịch sử / duyệt như cốt truyện.
+ */
+export async function writeProjectScript(deps: ProjectAiDeps, id: string, input: VideoAiRequest, signal: AbortSignal): Promise<VideoProjectDto> {
+  const state = await loadState(deps.db, id, input.revision)
+  if (!state.approved.story) throw invalid(['story'], 'Duyệt cốt truyện trước khi viết kịch bản')
+  if (state.stale.story) throw invalid(['story'], 'Brief đã đổi — Viết lại hoặc Giữ nguyên cốt truyện trước')
+  const brief = approvedBrief(state)
+  const story = VideoStory.parse(state.story)
+  const feedback = feedbackOf(input)
+  const revise = feedback && state.script ? { current: state.script, feedback } : undefined
+  const brand = videoBrandOf(await commonBrandProfile(deps.db, brief.pageIds))
+  const prompt = buildVideoScriptPrompt({ brief, story, brand, revise })
+  const res = await generateText(deps, {
+    feature: 'studio_script',
+    instructions: prompt.instructions,
+    input: prompt.input,
+    maxOutputTokens: prompt.maxOutputTokens,
+    jsonSchema: prompt.jsonSchema,
+    signal,
+  })
+  const script = parseVideoScriptOutput(res.text, brief, story.cast)
+  if (!script) throw aiEmpty('viết được kịch bản')
+  const content = VideoScriptDraft.parse(script)
+  const now = deps.now?.() ?? new Date()
+  return writeRow({ db: deps.db, now: deps.now }, state.row, {
+    script: content,
+    scriptBasedOn: state.fp.story,
+    scriptVersions: pushVersions(state.scriptVersions, state.script, { source: revise ? 'revise' : 'ai', feedback: revise ? feedback : '', content }, now),
+    approvals: withoutApproval(state.approvals, 'script'),
+  })
+}
+
+/**
+ * "Ghép từ kịch bản" (`studio_prompt`): kịch bản đã duyệt + dàn vai → model chữ dịch từng cảnh + mô tả từng vai sang tiếng
+ * Anh (không thấy lời) → server ghép prompt Muse. Số cảnh / số vai lệch → 502. Ghi prompt, `prompt_based_on` = dấu kịch
+ * bản, `prompt_manual = false`.
+ */
+export async function writeProjectPrompt(deps: ProjectAiDeps, id: string, input: VideoAiRequest, signal: AbortSignal): Promise<VideoProjectDto> {
+  const state = await loadState(deps.db, id, input.revision)
+  if (!state.approved.script) throw invalid(['script'], 'Duyệt kịch bản trước khi ghép prompt')
+  if (state.stale.script) throw invalid(['script'], 'Cốt truyện đã đổi — Viết lại hoặc Giữ nguyên kịch bản trước')
+  const brief = approvedBrief(state)
+  const cast = VideoStory.parse(state.story).cast
+  const script = VideoScript.parse(state.script)
+  const brand = videoBrandOf(await commonBrandProfile(deps.db, brief.pageIds))
+  const prompt = buildVideoScenesPrompt({ brief, script, cast, brand })
+  const res = await generateText(deps, {
+    feature: 'studio_prompt',
+    instructions: prompt.instructions,
+    input: prompt.input,
+    maxOutputTokens: prompt.maxOutputTokens,
+    jsonSchema: prompt.jsonSchema,
+    signal,
+  })
+  const scenes = parseVideoScenesOutput(res.text, script.scenes.length, cast.length)
+  if (!scenes) throw aiEmpty('ghép được prompt')
+  return writeRow({ db: deps.db, now: deps.now }, state.row, {
+    prompt: assembleMusePrompt({ brief, script, cast, scenes }),
+    promptBasedOn: state.fp.script,
+    promptManual: false,
+  })
+}
+
+/* ---------- Tạo video từ dự án ---------- */
+
+const projectInvalid = (message: string) => invalid(['projectId'], message)
+
+/**
+ * "Tạo nhanh 1 lần": cần kịch bản đã duyệt (không "đã đổi"), prompt có và không "đã đổi"; không thì 400 path `projectId`.
+ * Server lấy prompt, brief, kịch bản, khung hình, thời lượng, ảnh tham khảo (theo `brief.references`) từ dự án rồi đi đúng
+ * luồng `createVideoJob` (kiểm ảnh, phiên Muse, số video đang chạy); job lưu `project_id`.
+ */
+export async function createProjectVideoJob(deps: StudioDeps, projectId: string): Promise<VideoJobDto> {
+  const state = stateOf(await loadRow(deps.db, projectId))
+  if (!state.approved.script || state.stale.script) throw projectInvalid('Duyệt kịch bản trước khi tạo video')
+  const prompt = state.row.prompt?.trim() ?? ''
+  if (!prompt) throw projectInvalid('Chưa có prompt — bấm "Ghép từ kịch bản"')
+  if (state.stale.prompt) throw projectInvalid('Kịch bản đã đổi sau lần ghép prompt — Ghép lại hoặc Giữ nguyên')
+  if (prompt.length < VIDEO_PROMPT_MIN) throw projectInvalid(`Prompt tối thiểu ${VIDEO_PROMPT_MIN} ký tự`)
+  if (prompt.length > VIDEO_PROMPT_MAX) throw projectInvalid(`Prompt tối đa ${VIDEO_PROMPT_MAX} ký tự`)
+  const brief = VideoBrief.safeParse(state.brief)
+  const script = VideoScript.safeParse(state.script)
+  if (!brief.success || !script.success) throw projectInvalid('Duyệt kịch bản trước khi tạo video')
+  return createVideoJob(
+    deps,
+    {
+      idea: brief.data.idea,
+      prompt,
+      aspect: brief.data.aspect,
+      durationSec: brief.data.durationSec,
+      referenceAssetIds: brief.data.references.map((r) => r.assetId),
+      brief: brief.data,
+      script: script.data,
+    },
+    { projectId },
+  )
+}
