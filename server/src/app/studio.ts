@@ -11,12 +11,18 @@
 // - Storyboard (Story 10.5): `POST /studio/projects/:id/storyboard/frames {revision, scenes}` ·
 //   `POST /studio/projects/:id/storyboard/frames/:index/edit {revision, instruction}` (AI tạo ảnh — cần `jobs` + `cipher`) ·
 //   `POST /studio/projects/:id/storyboard/frames/:index/pick {revision, assetId}` → `VideoProjectDto`.
+// - Từng cảnh rồi ghép (Story 10.6): `POST /studio/projects/:id/clips {revision, scenes}` (tạo clip cảnh — cần `jobs`) ·
+//   `POST /studio/projects/:id/clips/:index/{pick|prompt|check}` · `POST /studio/projects/:id/montage {revision}` (ghép — cần
+//   `jobs`) → `VideoProjectDto`.
 // - `GET /api/v1/studio/jobs` → `{jobs}` · `POST /api/v1/studio/jobs` (tự viết prompt / Tạo lại, hoặc `{projectId}`) → 202
 //   `VideoJobDto` (cần `jobs`) · `DELETE /api/v1/studio/jobs/:id` → 204.
 // Không log email / OTP / brief / cốt truyện / kịch bản / góp ý / prompt / mô tả nhân vật / câu sửa khung (body không vào
 // log request).
 import {
   ApproveVideoProjectRequest,
+  CheckSceneClipRequest,
+  CreateMontageRequest,
+  CreateSceneClipsRequest,
   CreateStudioCharacterRequest,
   CreateStudioProductSetRequest,
   CreateVideoProjectRequest,
@@ -30,8 +36,10 @@ import {
   PatchStudioProductSetRequest,
   PatchVideoProjectRequest,
   PickFrameRequest,
+  PickSceneClipRequest,
   RestoreVersionRequest,
   RevisionRequest,
+  SceneClipPromptRequest,
   StudioCharacterDto,
   StudioCharactersResponse,
   StudioProductSetDto,
@@ -55,6 +63,11 @@ import type { Logger } from '../platform/log/index.ts'
 import type { RequestImagesDeps } from '../modules/content/index.ts'
 import {
   approveVideoProject,
+  checkSceneClip,
+  createMontage,
+  createSceneClips,
+  pickSceneClip,
+  setSceneClipPrompt,
   confirmMuseLogin,
   createProjectVideoJob,
   createStudioCharacter,
@@ -201,6 +214,37 @@ export function registerStudio(app: FastifyInstance, deps: StudioRouteDeps): voi
       const { id, index } = FrameParams.parse(req.params)
       const input = EditFrameRequest.parse(req.body ?? {})
       return VideoProjectDto.parse(await editStoryboardFrame(imageDeps, id, index, input))
+    })
+  }
+
+  /* ---------- Từng cảnh rồi ghép (Story 10.6) ---------- */
+
+  app.post('/api/v1/studio/projects/:id/clips/:index/pick', async (req): Promise<VideoProjectDto> => {
+    const { id, index } = FrameParams.parse(req.params)
+    const input = PickSceneClipRequest.parse(req.body ?? {})
+    return VideoProjectDto.parse(await pickSceneClip(projectDeps, id, index, input))
+  })
+  app.post('/api/v1/studio/projects/:id/clips/:index/prompt', async (req): Promise<VideoProjectDto> => {
+    const { id, index } = FrameParams.parse(req.params)
+    const input = SceneClipPromptRequest.parse(req.body ?? {})
+    return VideoProjectDto.parse(await setSceneClipPrompt(projectDeps, id, index, input))
+  })
+  app.post('/api/v1/studio/projects/:id/clips/:index/check', async (req): Promise<VideoProjectDto> => {
+    const { id, index } = FrameParams.parse(req.params)
+    const input = CheckSceneClipRequest.parse(req.body ?? {})
+    return VideoProjectDto.parse(await checkSceneClip(projectDeps, id, index, input))
+  })
+  if (deps.jobs) {
+    const clipDeps = { db: deps.db, studio: deps.studio, media: deps.media, jobs: deps.jobs, log: deps.log, now }
+    app.post('/api/v1/studio/projects/:id/clips', async (req): Promise<VideoProjectDto> => {
+      const { id } = IdParams.parse(req.params)
+      const input = CreateSceneClipsRequest.parse(req.body ?? {})
+      return VideoProjectDto.parse(await createSceneClips(clipDeps, id, input))
+    })
+    app.post('/api/v1/studio/projects/:id/montage', async (req): Promise<VideoProjectDto> => {
+      const { id } = IdParams.parse(req.params)
+      const input = CreateMontageRequest.parse(req.body ?? {})
+      return VideoProjectDto.parse(await createMontage(clipDeps, id, input))
     })
   }
 

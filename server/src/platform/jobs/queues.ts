@@ -106,6 +106,8 @@ export interface QueuePayloads {
   'privacy.orphan_files': Record<string, never>
   /** Story 10.1: tạo một video Xưởng video trên Muse (qua sidecar) rồi lưu Cloudinary. */
   'studio.generate': { videoJobId: string }
+  /** Story 10.6: ghép các clip cảnh đã chọn của job `montage` (ffmpeg ở sidecar). */
+  'studio.concat': { videoJobId: string }
   /** Story 10.1: chốt video kẹt (`running` quá 20 phút, `queued` quá 2 giờ) thành `failed`. */
   'studio.sweep': Record<string, never>
   /** Story 4.5: tin của chính trang chưa khớp tin nào của app — bản chuẩn hoá (dạng JSON) để thử khớp lại. */
@@ -613,6 +615,19 @@ export const QUEUES = {
   'studio.generate': {
     policy: 'standard',
     retryLimit: 0,
+    concurrency: 1,
+    expireInSeconds: 900,
+    pollingIntervalSeconds: 0.5,
+  },
+  // Module `studio` (Story 10.6): ghép video từ các clip cảnh đã chọn — sidecar tải clip từ Cloudinary, chuẩn hoá + nối bằng
+  // ffmpeg; worker tải file ghép về, upload Cloudinary. Không tốn lượt Muse nhưng nặng CPU → concurrency 1. Retry 1 (sidecar
+  // trả lại file đã ghép nếu đã có — idempotent theo job) sau 60 giây: đủ để sidecar xong lượt đang dở (sidecar tự chốt cả
+  // lượt ở 720 giây, dưới hạn HTTP 780 giây của server) rồi lượt sau dùng lại file. Chống trùng bằng
+  // `UPDATE … WHERE status='queued'`. Hạn 900 giây ≥ sidecar 720 giây + tải về / upload.
+  'studio.concat': {
+    policy: 'standard',
+    retryLimit: 1,
+    retryDelay: 60,
     concurrency: 1,
     expireInSeconds: 900,
     pollingIntervalSeconds: 0.5,

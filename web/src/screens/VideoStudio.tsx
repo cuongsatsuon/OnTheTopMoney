@@ -23,7 +23,7 @@ import { errorMessageOf } from '../lib/error-messages'
 import { LIBRARY_PATH } from '../lib/studio-library'
 import {
   ASPECT_OPTIONS,
-  DURATION_OPTIONS,
+  ONE_SHOT_DURATION_OPTIONS,
   EMPTY_MANUAL,
   PROJECT_STEP_LABEL,
   addManualRef,
@@ -368,7 +368,7 @@ function ManualCard({ loggedIn }: { loggedIn: boolean }) {
               <Segmented options={ASPECT_OPTIONS} value={draft.aspect} onChange={(aspect) => set({ aspect })} />
             </Field>
             <Field label="Thời lượng">
-              <Segmented options={DURATION_OPTIONS} value={`${draft.durationSec}`} onChange={(d) => set({ durationSec: Number(d) as VideoDuration })} />
+              <Segmented options={ONE_SHOT_DURATION_OPTIONS} value={`${draft.durationSec}`} onChange={(d) => set({ durationSec: Number(d) as VideoDuration })} />
             </Field>
           </div>
           <Field label="Prompt gửi Muse (tiếng Anh)" hint={`${draft.prompt.length}/${VIDEO_PROMPT_MAX}`}>

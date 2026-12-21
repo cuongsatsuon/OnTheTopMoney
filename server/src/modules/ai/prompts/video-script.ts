@@ -42,8 +42,11 @@ import { z } from 'zod'
 import { cutAtWord } from './image.ts'
 import type { VideoBrand } from './video.ts'
 
-/** Token đầu ra: tối đa 8 cảnh + 3 mở đầu × ~500 ký tự tiếng Việt ≈ 3.000 token + dư cho model suy luận. */
-export const VIDEO_SCRIPT_MAX_OUTPUT_TOKENS = 4_000
+/**
+ * Token đầu ra: tối đa `VIDEO_SCENES_MAX` cảnh + 3 mở đầu × ~500 ký tự tiếng Việt + dư cho model suy luận — 250 token mỗi
+ * cảnh trên nền 1.250 (8 cảnh = 4.000 như trước; Story 10.6: 12 cảnh = 5.000).
+ */
+export const VIDEO_SCRIPT_MAX_OUTPUT_TOKENS = 1_250 + (VIDEO_SCENES_MAX + VIDEO_HOOK_OPTIONS_MAX) * 250
 
 /** Kiểu video → khung kịch bản. */
 export const VIDEO_FORMAT_GUIDE: Record<VideoFormat, string> = {
@@ -267,7 +270,7 @@ const RawScript = z.object({ title: z.string(), hookOptions: z.array(RawScene), 
 
 /**
  * JSON của model → `VideoScript`: gộp một dòng, đổi số trong lời thành chữ (`spellNumbersVi`) rồi cắt từng trường ở ranh
- * giới từ, bỏ cảnh rỗng, tối đa 3 mở đầu / 8 cảnh; `speaker` / `onScreen` chỉ giữ key có trong dàn vai (`speaker` chỉ khi
+ * giới từ, bỏ cảnh rỗng, tối đa 3 mở đầu / `VIDEO_SCENES_MAX` cảnh; `speaker` / `onScreen` chỉ giữ key có trong dàn vai (`speaker` chỉ khi
  * `voice='dialogue'`), `voice='none'` → mọi lời rỗng; chuẩn hoá mốc giây theo `durationSec`; người nói vào `onScreen`.
  * Hỏng / không còn cảnh → `null`.
  */

@@ -11,6 +11,10 @@ Chỉ server OnTheTopMoney gọi (mạng `backend` của compose, không publish
 `/auth/confirm` xác nhận, lưu phiên mã hoá (`EncryptedMuseAuth`). Tạo video: một lượt một lúc (`asyncio.Lock`), video
 tải về `outputs/<jobRef>/video-<n>.<ext>`; gọi lại cùng `jobRef` khi đã có file → trả file cũ, không tạo lần nữa.
 Không log OTP, email, cookie, token, prompt hay thông báo lỗi gốc của Muse (chỉ tên lớp lỗi).
+
+Story 10.6: `/concat` ghép các clip cảnh (URL Cloudinary) thành `outputs/<jobRef>/video-1.mp4` bằng ffmpeg (`concat.py`).
+Khoá riêng `concat_lock` (ghép được trong lúc Muse đang tạo); bận → 503 `STUDIO_BUSY`. Lỗi: URL sai host / không https →
+400 `INVALID_REQUEST`; clip không còn → 400 `CLIP_UNAVAILABLE`; ffmpeg lỗi / quá giờ → 502 `CONCAT_FAILED`. Không log URL.
 """
 
 from __future__ import annotations
@@ -38,9 +42,16 @@ from pydantic.alias_generators import to_camel
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from . import __version__
+from .concat import CLIPS_MAX, CLIPS_MIN, OUTPUT_NAME, ConcatError, ConcatTools, check_clip_url, concat_clips, default_tools, probe
 from .settings import Settings
 
 log = logging.getLogger("video_studio")
+
+
+def quiet_http_logs() -> None:
+    """`httpx` / `httpcore` log mỗi request ở INFO kèm URL đầy đủ (URL clip Cloudinary khi ghép) → chỉ log từ WARNING."""
+    for name in ("httpx", "httpcore"):
+        logging.getLogger(name).setLevel(logging.WARNING)
 
 PENDING_LOGIN_TTL_SECONDS = 10 * 60
 CONFIRM_ATTEMPTS_MAX = 5
@@ -159,6 +170,17 @@ class GenerateBody(_Body):
     timeout_sec: int = Field(default=600, ge=60, le=900)
 
 
+class ConcatClip(_Body):
+    url: str = Field(min_length=8, max_length=2048)
+
+
+class ConcatBody(_Body):
+    job_ref: str = Field(pattern=JOB_REF.pattern)
+    clips: list[ConcatClip] = Field(min_length=CLIPS_MIN, max_length=CLIPS_MAX)
+    width: int = Field(ge=64, le=1920, multiple_of=2)
+    height: int = Field(ge=64, le=1920, multiple_of=2)
+
+
 @dataclass
 class PendingLogin:
     auth: AuthLike
@@ -210,8 +232,10 @@ def create_app(
     backend: MuseBackend | None = None,
     *,
     clock: Callable[[], float] = time.monotonic,
+    tools: ConcatTools | None = None,
 ) -> FastAPI:
     muse = backend or default_backend(settings)
+    concat_tools = tools or default_tools()
     for directory in (settings.muse_state_dir, settings.outputs_dir, settings.tmp_dir):
         directory.mkdir(parents=True, exist_ok=True, mode=0o700)
 
@@ -219,6 +243,7 @@ def create_app(
     status_cache: tuple[bool, float] | None = None
     auth_lock = asyncio.Lock()
     generate_lock = asyncio.Lock()
+    concat_lock = asyncio.Lock()
 
     def muse_error(exc: BaseException, what: str) -> StudioError:
         # Thông báo gốc của Muse có thể chép lại phản hồi / tên cookie → chỉ log tên lớp.
@@ -290,6 +315,10 @@ def create_app(
 
     @app.exception_handler(StudioError)
     async def _studio_error(_request: Any, exc: StudioError) -> JSONResponse:
+        return JSONResponse({"code": exc.code, "message": exc.message}, status_code=exc.status)
+
+    @app.exception_handler(ConcatError)
+    async def _concat_error(_request: Any, exc: ConcatError) -> JSONResponse:
         return JSONResponse({"code": exc.code, "message": exc.message}, status_code=exc.status)
 
     @app.exception_handler(RequestValidationError)
@@ -447,6 +476,43 @@ def create_app(
                 "downloadErrors": download_errors,
                 "reused": False,
             }
+
+    @router.post("/concat")
+    async def concat(body: ConcatBody) -> dict:
+        out_dir = settings.outputs_dir / body.job_ref
+        existing = _video_files(out_dir)
+        if existing:
+            # Gọi lại cùng job (server thử lại / mất kết nối lúc chờ) → trả file đã ghép.
+            duration = (await probe(concat_tools.run, out_dir / existing[0]["name"])).duration
+            return {"files": existing, "durationSec": round(duration, 2), "reused": True}
+        for clip in body.clips:
+            check_clip_url(clip.url, settings.fetch_hosts)
+        if concat_lock.locked():
+            raise StudioError(503, "STUDIO_BUSY", "đang ghép một video khác")
+        async with concat_lock:
+            prune_outputs()
+            started = time.monotonic()
+            with tempfile.TemporaryDirectory(dir=settings.tmp_dir) as tmp:
+                try:
+                    duration = await concat_clips(
+                        concat_tools,
+                        [clip.url for clip in body.clips],
+                        width=body.width,
+                        height=body.height,
+                        work_dir=Path(tmp),
+                        out_dir=out_dir,
+                    )
+                except ConcatError as exc:
+                    shutil.rmtree(out_dir, ignore_errors=True)
+                    log.warning("ghép video lỗi: %s (%d clip, %ds)", exc.code, len(body.clips), int(time.monotonic() - started))
+                    raise
+                except Exception as exc:  # noqa: BLE001
+                    shutil.rmtree(out_dir, ignore_errors=True)
+                    log.warning("ghép video lỗi không lường trước: %s", type(exc).__name__)
+                    raise StudioError(502, "CONCAT_FAILED", "ghép video lỗi") from None
+            log.info("ghép video xong: %d clip, %ds", len(body.clips), int(time.monotonic() - started))
+            files = [f for f in _video_files(out_dir) if f["name"] == OUTPUT_NAME]
+            return {"files": files, "durationSec": duration, "reused": False}
 
     @router.get("/files/{job_ref}/{name}")
     async def get_file(job_ref: str, name: str) -> FileResponse:

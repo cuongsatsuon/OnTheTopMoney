@@ -1,11 +1,13 @@
 // Thẻ một video của Xưởng video (Story 10.1 / 10.2 / 10.3): trạng thái, phát thử, tải về, tên dự án + "Mở dự án", "Tạo
 // lại", "Dùng lại kịch bản" (video 10.2 cũ), xoá. Dùng ở Thư viện `/xuong-video` và danh sách video của màn dự án.
+// Story 10.6: video ghép có nhãn "Video ghép" và không "Tạo lại" (ghép lại ở màn dự án).
 import { Download, FilePenLine, FolderOpen, RefreshCw, Trash2 } from 'lucide-react'
 import type { VideoJobDto } from '@ottm/shared'
 import { errorMessageOf } from '../lib/error-messages'
 import {
   JOB_STATUS_LABEL,
   JOB_STATUS_TONE,
+  canRecreateJob,
   canReuseScript,
   formatBytes,
   isActiveJob,
@@ -41,7 +43,10 @@ export function JobCard({
   return (
     <li className="flex min-w-0 flex-col gap-2 rounded-lg border border-border p-3">
       <div className="flex items-center justify-between gap-2">
-        <Chip tone={JOB_STATUS_TONE[job.status]}>{JOB_STATUS_LABEL[job.status]}</Chip>
+        <span className="flex items-center gap-1.5">
+          <Chip tone={JOB_STATUS_TONE[job.status]}>{JOB_STATUS_LABEL[job.status]}</Chip>
+          {job.kind === 'montage' && <Chip tone="info">Video ghép</Chip>}
+        </span>
         <span className="text-xs text-muted-foreground">{shortTime(job.createdAt)}</span>
       </div>
       {job.status === 'done' && job.videos.length > 0 ? (
@@ -65,7 +70,9 @@ export function JobCard({
           {job.status === 'failed'
             ? errorMessageOf({ code: job.errorCode ?? 'VIDEO_FAILED' })
             : job.status === 'running'
-              ? 'Muse đang tạo video… thường mất vài phút'
+              ? job.kind === 'montage'
+                ? 'Đang ghép các clip… thường dưới một phút'
+                : 'Muse đang tạo video… thường mất vài phút'
               : 'Đang chờ tới lượt…'}
         </div>
       )}
@@ -82,7 +89,7 @@ export function JobCard({
             Mở dự án
           </Button>
         )}
-        {!isActiveJob(job) && (
+        {!isActiveJob(job) && canRecreateJob(job) && (
           <Button size="sm" variant="ghost" icon={<RefreshCw size={13} />} disabled={!canRecreate} onClick={onRecreate} title="Tạo video mới cùng prompt, ảnh, brief, kịch bản">
             Tạo lại
           </Button>

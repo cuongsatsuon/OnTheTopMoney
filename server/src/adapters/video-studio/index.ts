@@ -2,6 +2,8 @@
 // Sidecar chỉ ở mạng nội bộ (compose `backend`, không publish cổng); mọi lời gọi kèm `X-Studio-Token`. Gọi bằng `fetch`
 // (test truyền sidecar giả — `fake.ts`). Không biết nghiệp vụ, không log, không ném lỗi thô: trả `{ok:false, kind}` đã
 // phân loại. Không bao giờ đưa token, OTP, email hay thông báo lỗi gốc của sidecar vào kết quả. Khởi tạo không gọi mạng.
+// Story 10.6: `concat` — sidecar tải các clip (URL Cloudinary https), chuẩn hoá + nối bằng ffmpeg, trả file `video-1.mp4`
+// trong thư mục của job ghép (lấy về bằng `fetchFile` như video Muse) + độ dài thật (ffprobe).
 export const STUDIO_ERROR_KINDS = [
   /** Chưa đặt `VIDEO_STUDIO_URL` / `VIDEO_STUDIO_TOKEN` — không gọi mạng. */
   'NOT_CONFIGURED',
@@ -25,6 +27,10 @@ export const STUDIO_ERROR_KINDS = [
   'NOT_FOUND',
   /** File tải về lớn hơn giới hạn của bên gọi. */
   'TOO_LARGE',
+  /** Story 10.6: ffmpeg ghép clip lỗi / quá giờ (sidecar 502 `CONCAT_FAILED`). */
+  'CONCAT_FAILED',
+  /** Story 10.6: clip nguồn không còn / tải không được (sidecar 400 `CLIP_UNAVAILABLE`: 403 / 404 / 410, redirect, quá cỡ). */
+  'CLIP_UNAVAILABLE',
 ] as const
 export type StudioErrorKind = (typeof STUDIO_ERROR_KINDS)[number]
 
@@ -71,6 +77,22 @@ export interface StudioGenerateResult {
   reused: boolean
 }
 
+export interface StudioConcatRequest {
+  /** Id job `montage` — thư mục file ghép ở sidecar; gọi lại khi đã có file → sidecar trả file cũ. */
+  jobRef: string
+  /** URL https của từng clip theo thứ tự cảnh (2–12; host phải nằm trong `VIDEO_STUDIO_FETCH_HOSTS` của sidecar). */
+  clips: readonly { url: string }[]
+  width: number
+  height: number
+  signal?: AbortSignal
+}
+
+export interface StudioConcatResult {
+  files: StudioFile[]
+  /** Độ dài file ghép (giây, ffprobe). */
+  durationSec: number
+}
+
 export interface VideoStudioClient {
   /** `false` khi thiếu URL / token: mọi thao tác trả `NOT_CONFIGURED`, không gọi mạng. */
   configured: boolean
@@ -83,6 +105,8 @@ export interface VideoStudioClient {
   fetchFile(jobRef: string, name: string, options: { maxBytes: number; signal?: AbortSignal }): Promise<StudioResult<{ data: Buffer }>>
   /** Xoá thư mục video của job ở sidecar (idempotent). */
   deleteFiles(jobRef: string): Promise<StudioResult<Record<never, never>>>
+  /** Story 10.6: ghép các clip thành một video (ffmpeg ở sidecar). */
+  concat(request: StudioConcatRequest): Promise<StudioResult<StudioConcatResult>>
 }
 
 export interface VideoStudioConfig {
@@ -101,12 +125,16 @@ export interface VideoStudioOptions {
   fileTimeoutMs?: number
   /** Thêm vào `timeoutSec` của lượt tạo: kết nối Hatch + tải video về sidecar. */
   generateGraceMs?: number
+  /** Story 10.6: hạn lời gọi ghép clip. */
+  concatTimeoutMs?: number
 }
 
 export const REQUEST_TIMEOUT_MS = 30_000
 export const LOGIN_TIMEOUT_MS = 120_000
 export const FILE_TIMEOUT_MS = 120_000
 export const GENERATE_GRACE_MS = 150_000
+/** Story 10.6: hạn HTTP lời gọi ghép — sidecar tự chốt cả lượt (tải clip + ffprobe + ffmpeg) ở 720 giây, thêm 60 giây dư. */
+export const CONCAT_TIMEOUT_MS = 780_000
 
 const JOB_REF = /^[A-Za-z0-9_-]{1,64}$/
 const FILE_NAME = /^video-[0-9]{1,2}\.(mp4|webm|mov|m4v)$/
@@ -122,6 +150,8 @@ export function classifyStudioError(status: number, code: unknown): StudioErrorK
   if (status === 409 || code === 'MUSE_LOGIN_EXPIRED') return 'LOGIN_EXPIRED'
   if (status === 504 || code === 'MUSE_TIMEOUT') return 'TIMEOUT'
   if (code === 'MUSE_ERROR') return 'MUSE_ERROR'
+  if (code === 'CONCAT_FAILED') return 'CONCAT_FAILED'
+  if (code === 'CLIP_UNAVAILABLE') return 'CLIP_UNAVAILABLE'
   if (status === 404) return 'NOT_FOUND'
   if (status === 400 || status === 422) return 'INVALID_REQUEST'
   return 'UNREACHABLE'
@@ -152,6 +182,7 @@ export function createVideoStudioClient(config: VideoStudioConfig, options: Vide
       generate: notConfigured,
       fetchFile: notConfigured,
       deleteFiles: notConfigured,
+      concat: notConfigured,
     }
   }
   const doFetch = options.fetch ?? fetch
@@ -159,6 +190,7 @@ export function createVideoStudioClient(config: VideoStudioConfig, options: Vide
   const loginTimeoutMs = options.loginTimeoutMs ?? LOGIN_TIMEOUT_MS
   const fileTimeoutMs = options.fileTimeoutMs ?? FILE_TIMEOUT_MS
   const graceMs = options.generateGraceMs ?? GENERATE_GRACE_MS
+  const concatTimeoutMs = options.concatTimeoutMs ?? CONCAT_TIMEOUT_MS
 
   /** Gọi sidecar; lỗi mạng / hết giờ → UNREACHABLE (huỷ do bên gọi → ném lại AbortError của bên gọi). */
   async function call(method: string, path: string, init: { body?: unknown; timeout: number; signal?: AbortSignal | undefined }): Promise<{ ok: true; res: Response } | StudioFailure> {
@@ -200,6 +232,18 @@ export function createVideoStudioClient(config: VideoStudioConfig, options: Vide
     return { ok: false, kind: 'UNREACHABLE', status: result.res.status }
   }
 
+  /** Danh sách file hợp lệ trong phản hồi sidecar (bỏ mục lạ). */
+  function filesOf(value: unknown): StudioFile[] {
+    const files: StudioFile[] = []
+    for (const f of Array.isArray(value) ? (value as unknown[]) : []) {
+      const item = (typeof f === 'object' && f !== null ? f : {}) as Json
+      if (typeof item.name === 'string' && FILE_NAME.test(item.name) && typeof item.bytes === 'number' && Number.isInteger(item.bytes) && item.bytes >= 0) {
+        files.push({ name: item.name, bytes: item.bytes })
+      }
+    }
+    return files
+  }
+
   async function authCall(method: string, path: string, body: unknown, timeout: number, signal?: AbortSignal): Promise<StudioResult<StudioAuthState>> {
     const result = await json(method, path, { body, timeout, signal })
     if (!result.ok) return result
@@ -225,13 +269,7 @@ export function createVideoStudioClient(config: VideoStudioConfig, options: Vide
       }
       const result = await json('POST', '/generate', { body, timeout: request.timeoutSec * 1000 + graceMs, signal: request.signal })
       if (!result.ok) return result
-      const files: StudioFile[] = []
-      for (const f of Array.isArray(result.json.files) ? (result.json.files as unknown[]) : []) {
-        const item = (typeof f === 'object' && f !== null ? f : {}) as Json
-        if (typeof item.name === 'string' && FILE_NAME.test(item.name) && typeof item.bytes === 'number' && Number.isInteger(item.bytes) && item.bytes >= 0) {
-          files.push({ name: item.name, bytes: item.bytes })
-        }
-      }
+      const files = filesOf(result.json.files)
       const downloadErrors = typeof result.json.downloadErrors === 'number' ? result.json.downloadErrors : 0
       return { ok: true, files, downloadErrors, reused: result.json.reused === true }
     },
@@ -254,6 +292,19 @@ export function createVideoStudioClient(config: VideoStudioConfig, options: Vide
         if (signal?.aborted) throw signal.reason ?? err
         return { ok: false, kind: 'UNREACHABLE', status: result.res.status }
       }
+    },
+
+    async concat(request) {
+      if (!JOB_REF.test(request.jobRef)) return { ok: false, kind: 'INVALID_REQUEST' }
+      const body = { jobRef: request.jobRef, clips: request.clips.map((c) => ({ url: c.url })), width: request.width, height: request.height }
+      const result = await json('POST', '/concat', { body, timeout: concatTimeoutMs, signal: request.signal })
+      if (!result.ok) return result
+      const durationSec = result.json.durationSec
+      const files = filesOf(result.json.files)
+      if (!files.length || typeof durationSec !== 'number' || !Number.isFinite(durationSec) || durationSec <= 0) {
+        return { ok: false, kind: 'CONCAT_FAILED', status: 200 }
+      }
+      return { ok: true, files, durationSec }
     },
 
     async deleteFiles(jobRef) {

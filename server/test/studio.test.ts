@@ -996,7 +996,7 @@ describe('POST /studio/jobs + studio.generate', () => {
     const res = await create()
     expect([res.statusCode, errorOf(res).code]).toEqual([409, 'STUDIO_BUSY'])
     // Job kẹt quá hạn không tính vào trần.
-    await handle.sql`update video_jobs set created_at = now() - interval '3 hours'`
+    await handle.sql`update video_jobs set created_at = now() - interval '5 hours'`
     expect((await create()).statusCode).toBe(202)
   })
 })

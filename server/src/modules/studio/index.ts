@@ -1,4 +1,4 @@
-// Module `studio` (Story 10.1 / 10.3 / 10.4 / 10.5, AD-1, AD-25): Xưởng video — sở hữu `video_jobs`, `video_projects`,
+// Module `studio` (Story 10.1 / 10.3 / 10.4 / 10.5 / 10.6, AD-1, AD-25): Xưởng video — sở hữu `video_jobs`, `video_projects`,
 // `studio_characters`, `studio_product_sets` (thư viện nhân vật + bộ ảnh sản phẩm, Story 10.4). Public API chỉ export từ
 // file này.
 // Khu riêng, KHÔNG nối vào bài đăng / chiến dịch. Gọi `content` (ảnh tham khảo, hồ sơ thương hiệu chung), `profiles` (nhận
@@ -11,7 +11,9 @@ export {
   videoJobs as videoJobsTable,
   videoProjects as videoProjectsTable,
   type StoredApprovals,
+  type StoredClip,
   type StoredFrame,
+  type StoredMontageClip,
   type StoredStudioVideo,
   type StudioCharacterRow,
   type StudioProductSetRow,
@@ -73,11 +75,17 @@ export {
 } from './projects.ts'
 // Story 10.5: storyboard — tạo / sửa / chọn khung đầu từng cảnh (ảnh AI qua `content.requestPromptImages`).
 export { editStoryboardFrame, generateStoryboardFrames, pickStoryboardFrame, type StoryboardImageDeps } from './storyboard.ts'
+// Story 10.6: video từng cảnh rồi ghép — clip mỗi cảnh (job `scene`), chọn / sửa prompt / tick, ghép (job `montage`).
+export { checkSceneClip, createMontage, createSceneClips, pickSceneClip, setSceneClipPrompt } from './clips.ts'
 export {
+  CONCAT_DEADLINE_MS,
+  ConcatRetry,
   GENERATE_DEADLINE_MS,
+  MONTAGE_SIZE,
   MUSE_WAIT_SEC,
   REFERENCE_MAX_SIDE,
   generateFailureCode,
+  handleConcatJob,
   handleGenerateJob,
   studioKeptImageIds,
   sweepStaleVideoJobs,

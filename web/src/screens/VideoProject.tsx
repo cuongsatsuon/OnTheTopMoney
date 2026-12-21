@@ -13,6 +13,8 @@
 //   nhân vật". Bước 5 hiện dải "Ảnh gửi Muse" (thứ tự Image 1…N).
 // - Story 10.5: bước 4 "Storyboard" (tuỳ chọn, `components/StoryboardStep.tsx`) — khung đầu từng cảnh; duyệt xong khung cảnh
 //   1 là ảnh số 1 gửi Muse. Bước 5 ghi rõ có / chưa có khung mở đầu.
+// - Story 10.6: bước 5 chọn cách tạo — "Từng cảnh rồi ghép" (mặc định, `components/SceneClipsStep.tsx`) hoặc "Tạo nhanh 1
+//   lần" (mờ khi video > 30 giây). Bước 1 chọn được 45 / 60 giây, kèm câu nhắc khi > 30 giây.
 import {
   AlertTriangle,
   ArrowLeft,
@@ -44,6 +46,7 @@ import {
   VIDEO_FEEDBACK_MAX,
   VIDEO_IDEA_MAX,
   VIDEO_OFFER_MAX,
+  VIDEO_ONE_SHOT_TOO_LONG,
   VIDEO_PRODUCT_NAME_MAX,
   VIDEO_PROMPT_MAX,
   VIDEO_REFERENCE_MAX,
@@ -81,6 +84,7 @@ import { AiLockHint } from '../components/AiLockHint'
 import { Content } from '../components/AppShell'
 import { ScreenSkeleton } from '../components/Skeleton'
 import { CharacterPickerDialog, CharacterThumbs, ProductSetDialog, StudioImageTile } from '../components/StudioLibraryParts'
+import { SceneClipsStep } from '../components/SceneClipsStep'
 import { StoryboardStep } from '../components/StoryboardStep'
 import { JobCard } from '../components/VideoJobCard'
 import { Button, Card, CardHeader, Chip, EmptyState, Field, Input, PageHeader, Segmented, Select, Switch, Textarea, cn } from '../components/ui'
@@ -96,6 +100,7 @@ import {
   VOICE_OPTIONS,
   canAddReference,
   clearLegacyDraft,
+  oneShotAllowed,
   promptIssue,
   recreateJobBody,
   shortTime,
@@ -533,7 +538,12 @@ function BriefTab({ editor, project, onNext }: { editor: Editor; project: VideoP
             <Field label="Khung hình">
               <Segmented options={ASPECT_OPTIONS} value={brief.aspect} onChange={(aspect) => set({ aspect })} />
             </Field>
-            <Field label="Thời lượng" hint={`Gợi ý ${minScenes === maxScenes ? minScenes : `${minScenes}–${maxScenes}`} cảnh, mỗi cảnh 6–8 giây`}>
+            <Field
+              label="Thời lượng"
+              hint={`Gợi ý ${minScenes === maxScenes ? minScenes : `${minScenes}–${maxScenes}`} cảnh, mỗi cảnh 6–8 giây${
+                oneShotAllowed(brief.durationSec) ? '' : ' · video dài hơn 30 giây tạo theo từng cảnh rồi ghép'
+              }`}
+            >
               <Segmented options={DURATION_OPTIONS} value={`${brief.durationSec}`} onChange={(d) => set({ durationSec: Number(d) as VideoDuration })} />
             </Field>
           </div>
@@ -1227,6 +1237,36 @@ function MuseImagesStrip({ project }: { project: VideoProjectDto }) {
 
 /* ---------- Bước 5: Video ---------- */
 
+type VideoMode = 'scenes' | 'once'
+
+/** Story 10.6: chọn cách tạo — "Tạo nhanh 1 lần" mờ khi video dài hơn 30 giây. */
+function VideoModeSwitch({ mode, onChange, onceAllowed }: { mode: VideoMode; onChange: (m: VideoMode) => void; onceAllowed: boolean }) {
+  const options: { id: VideoMode; label: string; disabled: boolean }[] = [
+    { id: 'scenes', label: 'Từng cảnh rồi ghép', disabled: false },
+    { id: 'once', label: 'Tạo nhanh 1 lần', disabled: !onceAllowed },
+  ]
+  return (
+    <div className="inline-flex rounded-md border border-border bg-surface p-0.5" role="radiogroup" aria-label="Cách tạo video">
+      {options.map((o) => (
+        <button
+          key={o.id}
+          role="radio"
+          aria-checked={mode === o.id}
+          disabled={o.disabled}
+          title={o.disabled ? VIDEO_ONE_SHOT_TOO_LONG : undefined}
+          onClick={() => onChange(o.id)}
+          className={cn(
+            'rounded-[6px] px-3 py-1 text-[13px] font-medium disabled:cursor-not-allowed disabled:opacity-50',
+            mode === o.id ? 'bg-primary-soft text-primary-hover' : 'text-muted-foreground hover:text-foreground',
+          )}
+        >
+          {o.label}
+        </button>
+      ))}
+    </div>
+  )
+}
+
 function VideoTab({ editor, project }: { editor: Editor; project: VideoProjectDto }) {
   const { aiLock, notify } = useApp()
   const status = useStudioStatus()
@@ -1235,11 +1275,15 @@ function VideoTab({ editor, project }: { editor: Editor; project: VideoProjectDt
   const recreate = useCreateVideoJob()
   const navigate = useNavigate()
   const [recreating, setRecreating] = useState<string | null>(null)
+  const onceAllowed = oneShotAllowed(project.brief.durationSec)
+  const [picked, setMode] = useState<VideoMode>('scenes')
+  const mode: VideoMode = onceAllowed ? picked : 'scenes'
   const loggedIn = status.data?.loggedIn === true
   const prompt = editor.edit!.prompt ?? ''
   const issue = promptIssue(prompt)
-  const mine = (jobs.data?.jobs ?? []).filter((j) => j.projectId === project.id)
-  const blocked = !loggedIn || !!issue || project.stale.prompt || editor.busy !== null || editor.saveState === 'error' || create.isPending
+  // Video ghép hiện ở cuối phần "Từng cảnh rồi ghép" — danh sách này chỉ còn video tạo một lần.
+  const mine = (jobs.data?.jobs ?? []).filter((j) => j.projectId === project.id && j.kind === 'full')
+  const blocked = !loggedIn || !onceAllowed || !!issue || project.stale.prompt || editor.busy !== null || editor.saveState === 'error' || create.isPending
 
   const submit = async () => {
     if (!(await editor.save())) return
@@ -1257,44 +1301,59 @@ function VideoTab({ editor, project }: { editor: Editor; project: VideoProjectDt
   return (
     <>
       <Card>
-        <CardHeader title="5 · Video" subtitle="Ghép prompt tiếng Anh từ kịch bản đã duyệt (lời tiếng Việt giữ nguyên văn), sửa tay nếu cần, rồi tạo video" />
+        <CardHeader
+          title="5 · Video"
+          subtitle="Ghép prompt tiếng Anh từ kịch bản đã duyệt (lời tiếng Việt giữ nguyên văn), rồi tạo từng cảnh và ghép — hoặc tạo cả video một lần"
+        />
         <div className="flex flex-col gap-4 p-4 pt-0">
           {project.stale.prompt && (
             <StaleBanner
-              text="brief, cốt truyện, kịch bản, nhân vật, storyboard hoặc ảnh gửi Muse đã đổi sau khi ghép prompt. Tạo nhanh bị khoá tới khi Viết lại hoặc Giữ nguyên."
+              text="brief, cốt truyện, kịch bản, nhân vật, storyboard hoặc ảnh gửi Muse đã đổi sau khi ghép prompt. Tạo clip / Tạo nhanh bị khoá tới khi Viết lại hoặc Giữ nguyên."
               editor={editor}
               onRewrite={() => void editor.ai('prompt')}
               onKeep={() => void editor.keep('prompt')}
             />
           )}
-          <MuseImagesStrip project={project} />
-          <Editable editor={editor}>
-            <Field label="Prompt gửi Muse (tiếng Anh)" hint={`${prompt.length}/${VIDEO_PROMPT_MAX}${project.promptManual ? ' · đã sửa tay' : ''}`}>
-              <Textarea
-                rows={14}
-                maxLength={VIDEO_PROMPT_MAX}
-                placeholder='Bấm "Ghép từ kịch bản" để AI dịch từng cảnh sang tiếng Anh, hoặc tự viết.'
-                value={prompt}
-                onChange={(e) => editor.change('prompt', e.target.value)}
-                className="font-mono text-[13px]"
-              />
-            </Field>
-          </Editable>
-          <AiBusy editor={editor} />
-          <ActionErrors editor={editor} />
-          <div className="flex flex-wrap items-center justify-between gap-3 border-t border-border pt-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex min-w-0 flex-col gap-1">
+              <VideoModeSwitch mode={mode} onChange={setMode} onceAllowed={onceAllowed} />
+              {!onceAllowed && <span className="text-xs text-muted-foreground">{VIDEO_ONE_SHOT_TOO_LONG}</span>}
+            </div>
             <AiLockHint locked={aiLock.locked}>
               <Button variant="ai" disabled={aiLock.locked || editor.busy !== null} onClick={() => void editor.ai('prompt')}>
                 {project.prompt === null ? 'Ghép từ kịch bản' : 'Ghép lại từ kịch bản'}
               </Button>
             </AiLockHint>
-            <Button variant="primary" icon={<Clapperboard size={15} />} disabled={blocked} onClick={() => void submit()}>
-              {create.isPending ? 'Đang gửi…' : 'Tạo nhanh 1 lần'}
-            </Button>
           </div>
-          <p className="text-xs text-muted-foreground">
-            Tạo cả video trong một lần (Muse thường mất vài phút). Tạo từng cảnh rồi ghép sẽ có ở bản sau.
-          </p>
+          <AiBusy editor={editor} />
+          <ActionErrors editor={editor} />
+          {mode === 'scenes' ? (
+            <SceneClipsStep editor={editor} project={project} loggedIn={loggedIn} />
+          ) : (
+            <>
+              <MuseImagesStrip project={project} />
+              <Editable editor={editor}>
+                <Field label="Prompt gửi Muse (tiếng Anh)" hint={`${prompt.length}/${VIDEO_PROMPT_MAX}${project.promptManual ? ' · đã sửa tay' : ''}`}>
+                  <Textarea
+                    rows={14}
+                    maxLength={VIDEO_PROMPT_MAX}
+                    placeholder='Bấm "Ghép từ kịch bản" để AI dịch từng cảnh sang tiếng Anh, hoặc tự viết.'
+                    value={prompt}
+                    onChange={(e) => editor.change('prompt', e.target.value)}
+                    className="font-mono text-[13px]"
+                  />
+                </Field>
+              </Editable>
+              <div className="flex flex-wrap items-center justify-between gap-3 border-t border-border pt-4">
+                <p className="text-xs text-muted-foreground">Tạo cả video trong một lần (Muse thường mất vài phút). Sửa prompt chung không đổi prompt từng cảnh.</p>
+                <Button variant="primary" icon={<Clapperboard size={15} />} disabled={blocked} onClick={() => void submit()}>
+                  {create.isPending ? 'Đang gửi…' : 'Tạo nhanh 1 lần'}
+                </Button>
+              </div>
+              {loggedIn && prompt.trim() && issue && <p className="text-sm text-muted-foreground">{issue}</p>}
+              {create.error ? <p className="text-sm text-danger">{composerErrorMessage(create.error)}</p> : null}
+            </>
+          )}
           {!loggedIn && (
             <p className="text-sm text-muted-foreground">
               Đăng nhập Muse ở{' '}
@@ -1304,12 +1363,10 @@ function VideoTab({ editor, project }: { editor: Editor; project: VideoProjectDt
               để tạo video.
             </p>
           )}
-          {loggedIn && prompt.trim() && issue && <p className="text-sm text-muted-foreground">{issue}</p>}
-          {create.error ? <p className="text-sm text-danger">{composerErrorMessage(create.error)}</p> : null}
         </div>
       </Card>
       <Card>
-        <CardHeader title="Video của dự án" subtitle={mine.length ? `${mine.length} video` : undefined} />
+        <CardHeader title="Video tạo một lần của dự án" subtitle={mine.length ? `${mine.length} video` : undefined} />
         <div className="p-4 pt-0">
           {mine.length === 0 ? (
             <p className="text-sm text-muted-foreground">Chưa có video nào từ dự án này.</p>
@@ -1319,7 +1376,7 @@ function VideoTab({ editor, project }: { editor: Editor; project: VideoProjectDt
                 <JobCard
                   key={job.id}
                   job={job}
-                  canRecreate={loggedIn && !recreate.isPending}
+                  canRecreate={loggedIn && !recreate.isPending && onceAllowed}
                   error={recreating === job.id && recreate.error ? composerErrorMessage(recreate.error) : null}
                   onRecreate={() => {
                     setRecreating(job.id)

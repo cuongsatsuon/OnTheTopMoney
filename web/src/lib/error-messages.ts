@@ -65,6 +65,8 @@ export const ERROR_MESSAGES: Record<ErrorCode, string> = {
   STUDIO_BUSY: 'Đang tạo nhiều video cùng lúc. Chờ video đang tạo xong rồi tạo tiếp.',
   VIDEO_JOB_RUNNING: 'Video đang tạo — chờ xong rồi xoá.',
   VIDEO_FAILED: 'Chưa tạo được video. Thử lại hoặc đổi prompt.',
+  CLIP_MISSING: 'Clip của một cảnh không còn. Tạo lại cảnh đó rồi ghép lại.',
+  CONCAT_FAILED: 'Chưa ghép được video. Thử lại sau ít phút.',
   MUSE_NOT_LOGGED_IN: 'Chưa đăng nhập Muse hoặc phiên đã hết. Đăng nhập lại ở thẻ Tài khoản Muse.',
   MUSE_LOGIN_FAILED: 'Mã không đúng hoặc Muse không gửi được mã. Kiểm tra lại rồi thử lại.',
   MUSE_LOGIN_EXPIRED: 'Mã đã hết hạn. Bấm Gửi mã để nhận mã mới.',

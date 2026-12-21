@@ -6,20 +6,23 @@
 // - Story 10.3: job tạo từ dự án lưu `project_id` (xoá dự án → null).
 // - Tạo video: kiểm cấu hình, ảnh tham khảo, phiên Muse, số video đang chạy → ghi `video_jobs` + enqueue `studio.generate`
 //   cùng transaction. Job KHÔNG retry (Muse có thể đã trừ lượt) — chủ shop tự bấm tạo lại.
+// - Story 10.6: job có `kind` — `full` (cả video), `scene` (clip một cảnh, tạo ở `clips.ts`), `montage` (video ghép). Thư viện
+//   không liệt kê clip cảnh; trần `VIDEO_ACTIVE_JOBS_MAX` chỉ đếm `full` / `montage`, clip cảnh có trần riêng.
 import {
   VIDEO_ACTIVE_JOBS_MAX,
   VIDEO_JOBS_LIST_MAX,
+  VIDEO_SCENE_JOBS_ACTIVE_MAX,
   VideoBrief,
   VideoScript,
   normalizeScript,
   type ParsedCreateVideoJobPromptRequest,
   type StudioStatusResponse,
   type VideoAspect,
-  type VideoDuration,
   type VideoJobDto,
   type VideoJobErrorCode,
+  type VideoJobKind,
 } from '@ottm/shared'
-import { and, desc, eq, inArray, sql } from 'drizzle-orm'
+import { and, desc, eq, inArray, ne, sql } from 'drizzle-orm'
 import type { MediaStores } from '../../adapters/media/index.ts'
 import type { StudioFailure, VideoStudioClient } from '../../adapters/video-studio/index.ts'
 import { bossDbFor, type Db, type DbExecutor } from '../../platform/db/index.ts'
@@ -32,8 +35,11 @@ import { videoJobs, type VideoJobRow } from './schema.ts'
 
 /** Job `running` quá lâu (worker chết / job hết hạn) → coi như lỗi. Lớn hơn hạn job `studio.generate` (900 giây). */
 export const VIDEO_RUNNING_STALE_MS = 20 * 60_000
-/** Job `queued` quá lâu (worker không chạy) → coi như lỗi. */
-export const VIDEO_QUEUED_STALE_MS = 2 * 60 * 60_000
+/**
+ * Job `queued` quá lâu (worker không chạy) → coi như lỗi. Story 10.6: 4 giờ (trước 2 giờ) — video 12 cảnh xếp 12 lượt Muse
+ * chạy lần lượt, lượt cuối có thể chờ vài giờ.
+ */
+export const VIDEO_QUEUED_STALE_MS = 4 * 60 * 60_000
 
 /** Câu lỗi dưới ô ảnh tham khảo (`VALIDATION_FAILED` path `referenceAssetIds`). */
 export const STUDIO_REFERENCE_MISSING = 'Ảnh tham khảo không còn — tải ảnh lên lại'
@@ -120,20 +126,32 @@ function parseStored<T>(schema: { safeParse(v: unknown): { success: true; data: 
   return parsed.success ? parsed.data : null
 }
 
-/** `images`: ảnh tham khảo còn trong kho (id → url); ảnh không có trong map hiện `url: null`. */
+/**
+ * `images`: ảnh tham khảo còn trong kho (id → url); ảnh không có trong map hiện `url: null`. Story 10.6: video ghép báo độ
+ * dài thật (ffprobe, lưu ở `videos[0].durationSec`) thay vì thời lượng brief.
+ */
 export function toVideoJobDto(row: VideoJobRow, now: Date, images: ReadonlyMap<string, { url: string }> = new Map()): VideoJobDto {
   const stale = isStaleVideoJob(row, now)
+  const kind = row.kind as VideoJobKind
+  const measured = kind === 'montage' ? row.videos[0]?.durationSec : undefined
   return {
     id: row.id,
+    kind,
+    sceneIndex: kind === 'scene' ? row.sceneIndex : null,
     idea: row.idea,
     prompt: row.prompt,
     aspect: row.aspect as VideoAspect,
-    durationSec: row.durationSec as VideoDuration,
+    durationSec: measured && measured > 0 ? measured : row.durationSec,
     referenceCount: row.referenceAssetIds.length,
     references: row.referenceAssetIds.map((id) => ({ assetId: id, url: images.get(id)?.url ?? null })),
     status: stale ? 'failed' : (row.status as VideoJobDto['status']),
     errorCode: stale ? 'VIDEO_FAILED' : (row.errorCode as VideoJobErrorCode | null),
-    videos: row.videos.map((v) => ({ url: v.url, bytes: v.bytes, format: v.format })),
+    videos: row.videos.map((v) => ({
+      url: v.url,
+      bytes: v.bytes,
+      format: v.format,
+      ...(typeof v.durationSec === 'number' && v.durationSec > 0 ? { durationSec: v.durationSec } : {}),
+    })),
     createdAt: row.createdAt.toISOString(),
     startedAt: row.startedAt?.toISOString() ?? null,
     finishedAt: stale ? null : (row.finishedAt?.toISOString() ?? null),
@@ -143,9 +161,14 @@ export function toVideoJobDto(row: VideoJobRow, now: Date, images: ReadonlyMap<s
   }
 }
 
-/** Thư viện: `VIDEO_JOBS_LIST_MAX` video mới nhất. */
+/** Thư viện: `VIDEO_JOBS_LIST_MAX` video mới nhất (Story 10.6: không gồm clip cảnh — clip chỉ hiện trong dự án). */
 export async function listVideoJobs(db: DbExecutor, now: Date = new Date()): Promise<VideoJobDto[]> {
-  const rows = await db.select().from(videoJobs).orderBy(desc(videoJobs.createdAt), desc(videoJobs.id)).limit(VIDEO_JOBS_LIST_MAX)
+  const rows = await db
+    .select()
+    .from(videoJobs)
+    .where(ne(videoJobs.kind, 'scene'))
+    .orderBy(desc(videoJobs.createdAt), desc(videoJobs.id))
+    .limit(VIDEO_JOBS_LIST_MAX)
   const images = await uploadedImagesById(db, rows.flatMap((r) => r.referenceAssetIds))
   return rows.map((r) => toVideoJobDto(r, now, images))
 }
@@ -172,6 +195,64 @@ function checkBriefInput(input: ParsedCreateVideoJobPromptRequest, matchReferenc
 }
 
 /**
+ * Kiểm trước khi gửi việc cho sidecar (dùng chung tạo video / clip cảnh / ghép): sidecar + Cloudinary đã cấu hình, `needsMuse`
+ * → sidecar trả lời + đã đăng nhập Muse. Trả ảnh tham khảo còn trong kho; thiếu ảnh nào → 400 path `referenceAssetIds`.
+ */
+export async function studioPreflight(
+  deps: Pick<StudioDeps, 'db' | 'studio' | 'media'>,
+  referenceAssetIds: readonly string[],
+  needsMuse = true,
+): Promise<Map<string, { url: string }>> {
+  if (!deps.studio.configured) throw studioFailure({ ok: false, kind: 'NOT_CONFIGURED' })
+  if (!deps.media.configured) throw new AppError('MEDIA_NOT_CONFIGURED', 500, { message: 'CLOUDINARY_URL chưa đặt' })
+  const refs = await uploadedImagesById(deps.db, [...referenceAssetIds])
+  if (referenceAssetIds.some((id) => !refs.has(id))) {
+    throw new AppError('VALIDATION_FAILED', 400, {
+      message: STUDIO_REFERENCE_MISSING,
+      details: [{ path: ['referenceAssetIds'], message: STUDIO_REFERENCE_MISSING }],
+    })
+  }
+  const status = await deps.studio.status()
+  if (!status.ok) throw studioFailure(status)
+  if (needsMuse && !status.loggedIn) throw studioFailure({ ok: false, kind: 'NOT_LOGGED_IN' })
+  return new Map(refs)
+}
+
+/** Khoá tư vấn theo transaction (một chủ shop): hai lượt bấm cùng lúc không vượt trần job đang chạy. */
+export async function lockVideoJobs(tx: DbExecutor): Promise<void> {
+  await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended('studio:video_jobs', 0))`)
+}
+
+/**
+ * Số job đang chờ / đang tạo (chưa quá hạn) theo nhóm trần: `scene` = clip cảnh (`VIDEO_SCENE_JOBS_ACTIVE_MAX`), `video` = job
+ * `full` / `montage` (`VIDEO_ACTIVE_JOBS_MAX`). Gọi sau `lockVideoJobs` trong cùng transaction.
+ */
+export async function activeVideoJobs(tx: DbExecutor, group: 'scene' | 'video', now: Date): Promise<number> {
+  const rows = await tx
+    .select({ status: videoJobs.status, createdAt: videoJobs.createdAt, startedAt: videoJobs.startedAt })
+    .from(videoJobs)
+    .where(and(inArray(videoJobs.status, ['queued', 'running']), group === 'scene' ? eq(videoJobs.kind, 'scene') : ne(videoJobs.kind, 'scene')))
+  return rows.filter((r) => !isStaleVideoJob(r, now)).length
+}
+
+/** Trần job `full` / `montage` đang chạy → `STUDIO_BUSY`. */
+export async function assertVideoSlot(tx: DbExecutor, now: Date): Promise<void> {
+  if ((await activeVideoJobs(tx, 'video', now)) >= VIDEO_ACTIVE_JOBS_MAX) {
+    throw new AppError('STUDIO_BUSY', 409, { message: `Đang tạo ${VIDEO_ACTIVE_JOBS_MAX} video — chờ xong rồi tạo tiếp` })
+  }
+}
+
+/** Trần clip cảnh đang chạy: thêm `adding` clip nữa có vượt `VIDEO_SCENE_JOBS_ACTIVE_MAX` → `STUDIO_BUSY`. */
+export async function assertSceneSlots(tx: DbExecutor, adding: number, now: Date): Promise<void> {
+  const active = await activeVideoJobs(tx, 'scene', now)
+  if (active + adding > VIDEO_SCENE_JOBS_ACTIVE_MAX) {
+    throw new AppError('STUDIO_BUSY', 409, {
+      message: `Đang tạo ${active} clip cảnh — tối đa ${VIDEO_SCENE_JOBS_ACTIVE_MAX} clip cùng lúc, chờ bớt rồi tạo tiếp`,
+    })
+  }
+}
+
+/**
  * "Tạo video" (`opts.projectId` = tạo từ dự án, Story 10.3). Chặn trước khi ghi: brief / kịch bản không khớp, sidecar / Cloudinary chưa cấu hình, ảnh tham khảo không
  * còn, sidecar không trả lời, chưa đăng nhập Muse, đã có `VIDEO_ACTIVE_JOBS_MAX` video đang chờ / đang tạo (`STUDIO_BUSY`).
  */
@@ -181,29 +262,11 @@ export async function createVideoJob(
   opts: { projectId?: string | undefined } = {},
 ): Promise<VideoJobDto> {
   const script = checkBriefInput(input, !opts.projectId)
-  if (!deps.studio.configured) throw studioFailure({ ok: false, kind: 'NOT_CONFIGURED' })
-  if (!deps.media.configured) throw new AppError('MEDIA_NOT_CONFIGURED', 500, { message: 'CLOUDINARY_URL chưa đặt' })
-  const refs = await uploadedImagesById(deps.db, input.referenceAssetIds)
-  if (input.referenceAssetIds.some((id) => !refs.has(id))) {
-    throw new AppError('VALIDATION_FAILED', 400, {
-      message: STUDIO_REFERENCE_MISSING,
-      details: [{ path: ['referenceAssetIds'], message: STUDIO_REFERENCE_MISSING }],
-    })
-  }
-  const status = await deps.studio.status()
-  if (!status.ok) throw studioFailure(status)
-  if (!status.loggedIn) throw studioFailure({ ok: false, kind: 'NOT_LOGGED_IN' })
+  const refs = await studioPreflight(deps, input.referenceAssetIds)
   const now = deps.now?.() ?? new Date()
   return deps.db.transaction(async (tx) => {
-    // Một chủ shop: khoá tư vấn theo transaction để hai lượt bấm cùng lúc không vượt trần.
-    await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended('studio:video_jobs', 0))`)
-    const active = await tx
-      .select({ status: videoJobs.status, createdAt: videoJobs.createdAt, startedAt: videoJobs.startedAt })
-      .from(videoJobs)
-      .where(inArray(videoJobs.status, ['queued', 'running']))
-    if (active.filter((r) => !isStaleVideoJob(r, now)).length >= VIDEO_ACTIVE_JOBS_MAX) {
-      throw new AppError('STUDIO_BUSY', 409, { message: `Đang tạo ${VIDEO_ACTIVE_JOBS_MAX} video — chờ xong rồi tạo tiếp` })
-    }
+    await lockVideoJobs(tx)
+    await assertVideoSlot(tx, now)
     const [row] = await tx
       .insert(videoJobs)
       .values({

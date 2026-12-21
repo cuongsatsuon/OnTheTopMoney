@@ -168,6 +168,8 @@ services:
       VIDEO_STUDIO_TOKEN: ${VIDEO_STUDIO_TOKEN:-}
       VIDEO_STUDIO_STATE_KEY: ${VIDEO_STUDIO_STATE_KEY:-}
       VIDEO_STUDIO_STATE_DIR: /data
+      # Story 10.6: host được phép tải clip khi ghép video (https, cách nhau dấu phẩy); trống → res.cloudinary.com.
+      VIDEO_STUDIO_FETCH_HOSTS: ${VIDEO_STUDIO_FETCH_HOSTS:-}
     volumes:
       - video_studio_data:/data
     read_only: true

@@ -78,6 +78,10 @@ export const ERROR_CODES = [
   /** Video đang tạo — chưa xoá được. */
   'VIDEO_JOB_RUNNING',
   'VIDEO_FAILED',
+  /** Story 10.6: clip nguồn của video ghép không còn. */
+  'CLIP_MISSING',
+  /** Story 10.6: sidecar ghép clip lỗi (ffmpeg). */
+  'CONCAT_FAILED',
   /** Chưa đăng nhập Muse / phiên Muse đã hết. */
   'MUSE_NOT_LOGGED_IN',
   /** Muse không gửi được mã, hoặc mã sai / hết hạn. */

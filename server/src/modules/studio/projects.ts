@@ -16,12 +16,19 @@
 //   chọn ở `storyboard.ts`). Khung "cũ" khi dấu khung (`frames.ts`) lệch dấu lúc tạo; dấu bước = `{kịch bản, nhân vật, id
 //   khung theo cảnh}`. Mỗi lần ghi kịch bản → cắt / nối `frames` cho khớp số cảnh. Storyboard đã duyệt → khung cảnh 1 là
 //   ảnh số 1 gửi Muse (`pickMuseImages({openingFrame})`) — nằm trong dấu prompt nên duyệt / bỏ duyệt làm prompt "đã đổi".
+// - Story 10.6: video từng cảnh — mỗi cảnh một clip (`clips.scenes`, theo vị trí cảnh; tạo / chọn / sửa / tick / ghép ở
+//   `clips.ts`). Prompt cảnh = bản sửa tay hoặc ghép thuần từ `prompt_parts` (lưu lúc AI ghép prompt; "Ghép lại" xoá bản sửa
+//   tay từng cảnh); ảnh cảnh = `pickSceneImages` (khung của cảnh khi storyboard đã duyệt). Mỗi lần ghi kịch bản → cắt / nối
+//   `clips` cho khớp số cảnh. "Tạo nhanh 1 lần" chỉ cho video ≤ `VIDEO_ONE_SHOT_MAX_SEC`.
 // jsonb luôn đọc lại qua schema: dòng hỏng → brief nháp mặc định, cốt truyện / kịch bản null, phiên bản hỏng bị bỏ (không
 // 500). Không log nội dung brief / cốt truyện / kịch bản / góp ý / prompt.
 import { randomUUID } from 'node:crypto'
 import {
   VIDEO_BRIEF_DRAFT_DEFAULT,
   VIDEO_CAST_KEYS,
+  VIDEO_MONTAGES_MAX,
+  VIDEO_ONE_SHOT_MAX_SEC,
+  VIDEO_ONE_SHOT_TOO_LONG,
   VIDEO_PROJECT_UNTITLED,
   VIDEO_PROJECTS_LIST_MAX,
   VIDEO_PROMPT_MAX,
@@ -41,6 +48,7 @@ import {
   normalizeScript,
   pickFrameRefs,
   pickMuseImages,
+  pickSceneImages,
   scriptIssues,
   stepFingerprint,
   withSpeakersOnScreen,
@@ -57,6 +65,7 @@ import {
   type VideoCastKey,
   type VideoCastMember,
   type VideoCharacterLinks,
+  type VideoClipPick,
   type VideoJobDto,
   type VideoProjectDto,
   type VideoProjectStep,
@@ -64,12 +73,13 @@ import {
   type VideoSceneDraft,
   type VideoVersionSource,
 } from '@ottm/shared'
-import { and, desc, eq } from 'drizzle-orm'
+import { and, desc, eq, inArray } from 'drizzle-orm'
 import type { ZodError } from 'zod'
 import type { DbExecutor } from '../../platform/db/index.ts'
 import { AppError } from '../../platform/errors/index.ts'
 import {
   assembleMusePrompt,
+  assembleScenePrompt,
   buildVideoScenesPrompt,
   buildVideoScriptPrompt,
   buildVideoStoryPrompt,
@@ -78,12 +88,14 @@ import {
   parseVideoScriptOutput,
   parseVideoStoryOutput,
   type VideoBrand,
+  type VideoScenesOutput,
 } from '../ai/index.ts'
 import { commonBrandProfile, uploadedImagesById } from '../content/index.ts'
 import { fitFrames, frameFingerprint, frameImageIds, framesOf } from './frames.ts'
 import { charactersByIds, idsByKey, productSetInfo, studioImagesById, type LinkedCharacter } from './library.ts'
-import { videoJobs, videoProjects, type StoredApprovals, type StoredFrame, type VideoProjectRow } from './schema.ts'
-import { createVideoJob, type StudioDeps, type StudioPromptDeps } from './service.ts'
+import { clipFingerprint, clipJobIds, clipsOf, fitClips, promptPartsOf } from './scene-clips.ts'
+import { videoJobs, videoProjects, type StoredApprovals, type StoredClip, type StoredFrame, type VideoJobRow, type VideoProjectRow } from './schema.ts'
+import { createVideoJob, isStaleVideoJob, toVideoJobDto, type StudioDeps, type StudioPromptDeps } from './service.ts'
 
 /* ---------- Đọc dòng + dấu bước ---------- */
 
@@ -148,6 +160,13 @@ interface ProjectContext {
   productSet: { id: string; name: string; images: Partial<Record<'front' | 'side' | 'label', string>> } | null
   images: ReadonlyMap<string, { url: string }>
   frameImages: ReadonlyMap<string, StudioImage>
+  /** Story 10.6: job `scene` của các cảnh (id → dòng; job đã xoá thì không có). */
+  clipJobs: ReadonlyMap<string, VideoJobRow>
+  /** Story 10.6: video ghép của dự án, mới nhất trước (≤ `VIDEO_MONTAGES_MAX`). */
+  montages: VideoJobRow[]
+  /** Story 10.6: ảnh tham khảo của các job trên (id → url) cho DTO job. */
+  jobImages: ReadonlyMap<string, { url: string }>
+  now: Date
 }
 
 /** Vai → nhân vật: chỉ khoá vai hợp lệ + id uuid (dòng hỏng → bỏ phần hỏng). */
@@ -186,6 +205,31 @@ export interface FrameState {
   image: StudioImage | null
 }
 
+/** Một clip cảnh (Story 10.6): clip đã lưu + prompt / ảnh sẽ gửi + dấu + lượt + đã chọn / sẵn sàng / cũ / đang chạy. */
+export interface ClipState {
+  stored: StoredClip
+  /** Prompt sẽ gửi (bản sửa tay hoặc ghép từ `prompt_parts`); null = chưa ghép prompt. */
+  prompt: string | null
+  images: MuseImagePick[]
+  /** Dấu prompt + ảnh hiện tại (null khi chưa có prompt). */
+  fp: string | null
+  /** Lượt còn trong DB, mới nhất trước. */
+  takes: VideoJobRow[]
+  /**
+   * Bản chọn hiệu lực: bản người dùng chọn (lượt còn trong DB), không có thì tự chọn video 0 của lượt `done` CŨ NHẤT còn
+   * trong lượt (ổn định khi lượt mới xong sau). Chỉ bản người dùng chọn được lưu — worker không ghi dự án.
+   */
+  pick: VideoClipPick | null
+  /** `pick` là bản tự chọn (chưa lưu). */
+  pickAuto: boolean
+  /** Job của `pick` hoặc null. */
+  picked: VideoJobRow | null
+  ready: boolean
+  stale: boolean
+  /** Còn lượt đang chờ / đang tạo (chưa quá hạn). */
+  active: boolean
+}
+
 export interface ProjectState {
   row: VideoProjectRow
   brief: BriefDraft
@@ -200,6 +244,12 @@ export interface ProjectState {
   imageInput: FrameRefInput
   /** Story 10.5: một khung cho mỗi cảnh của kịch bản (chưa có kịch bản → rỗng). */
   frames: FrameState[]
+  /** Story 10.6: phần model trả lúc ghép prompt (khớp số cảnh / số vai), không có → null. */
+  parts: VideoScenesOutput | null
+  /** Story 10.6: một clip cho mỗi cảnh của kịch bản. */
+  clips: ClipState[]
+  /** Story 10.6: storyboard đã duyệt (khung từng cảnh gửi cho clip của cảnh đó). */
+  storyboardApproved: boolean
   museImages: MuseImagePick[]
   fp: Fingerprints
   approved: VideoProjectDto['approved']
@@ -214,8 +264,16 @@ function approvalsOf(value: unknown): StoredApprovals {
   return out
 }
 
-/** Nhân vật đã gắn, bộ sản phẩm, ảnh còn dùng được, ô khung storyboard của một dự án. */
-async function contextOf(db: DbExecutor, brief: BriefDraft, links: VideoCharacterLinks, frames: readonly StoredFrame[]): Promise<ProjectContext> {
+/** Nhân vật đã gắn, bộ sản phẩm, ảnh còn dùng được, ô khung storyboard, job clip / video ghép của một dự án. */
+async function contextOf(
+  db: DbExecutor,
+  projectId: string,
+  brief: BriefDraft,
+  links: VideoCharacterLinks,
+  frames: readonly StoredFrame[],
+  clips: readonly StoredClip[],
+): Promise<ProjectContext> {
+  const now = new Date()
   const characters = await charactersByIds(db, Object.values(links))
   const productSet = await productSetInfo(db, brief.productSetId)
   const frameIds = frameImageIds(frames)
@@ -225,11 +283,70 @@ async function contextOf(db: DbExecutor, brief: BriefDraft, links: VideoCharacte
     ...[...characters.values()].flatMap((c) => (c.front ? [c.front] : [])),
     ...frames.flatMap((f) => (f.assetId ? [f.assetId] : [])),
   ]
-  return { characters, productSet, images: await uploadedImagesById(db, ids), frameImages: await studioImagesById(db, frameIds, new Date()) }
+  const jobIds = clipJobIds(clips)
+  const clipRows = jobIds.length ? await db.select().from(videoJobs).where(and(inArray(videoJobs.id, jobIds), eq(videoJobs.projectId, projectId))) : []
+  const montages = await db
+    .select()
+    .from(videoJobs)
+    .where(and(eq(videoJobs.projectId, projectId), eq(videoJobs.kind, 'montage')))
+    .orderBy(desc(videoJobs.createdAt), desc(videoJobs.id))
+    .limit(VIDEO_MONTAGES_MAX)
+  return {
+    characters,
+    productSet,
+    images: await uploadedImagesById(db, ids),
+    frameImages: await studioImagesById(db, frameIds, now),
+    clipJobs: new Map(clipRows.filter((r) => r.kind === 'scene').map((r) => [r.id, r])),
+    montages,
+    jobImages: await uploadedImagesById(db, clipRows.flatMap((r) => r.referenceAssetIds)),
+    now,
+  }
 }
 
 /** Khung lưu của dòng, khớp số cảnh của kịch bản. */
 const storedFramesOf = (row: Pick<VideoProjectRow, 'storyboard'>, script: ScriptDraft | null) => fitFrames(framesOf(row.storyboard), script?.scenes.length ?? 0)
+/** Story 10.6: clip lưu của dòng, khớp số cảnh của kịch bản. */
+const storedClipsOf = (row: Pick<VideoProjectRow, 'clips'>, script: ScriptDraft | null) => fitClips(clipsOf(row.clips), script?.scenes.length ?? 0)
+
+/**
+ * Story 10.6: trạng thái clip từng cảnh. Prompt = bản sửa tay, không có thì ghép từ `parts` (chưa ghép → null); ảnh =
+ * `pickSceneImages` (khung của cảnh chỉ khi storyboard đã duyệt); `stale` = job đã chọn lệch dấu `{prompt, images}` hiện tại.
+ */
+function clipStatesOf(
+  row: VideoProjectRow,
+  brief: BriefDraft,
+  story: StoryDraft | null,
+  script: ScriptDraft | null,
+  frames: readonly FrameState[],
+  storyboardApproved: boolean,
+  imageInput: FrameRefInput,
+  parts: VideoScenesOutput | null,
+  ctx: ProjectContext,
+): ClipState[] {
+  const stored = storedClipsOf(row, script)
+  const scenes = script?.scenes ?? []
+  const cast = story?.cast ?? []
+  return scenes.map((scene, index) => {
+    const clip = stored[index]!
+    const frame = storyboardApproved ? (frames[index]?.stored.assetId ?? null) : null
+    const images = pickSceneImages(scene, { ...imageInput, index, frame })
+    const assembled = parts ? assembleScenePrompt(parts, index, { brief, script: { scenes }, cast, images }) : null
+    const prompt = clip.prompt ?? assembled
+    const fp = prompt ? clipFingerprint(prompt, images.map((m) => m.assetId)) : null
+    const takes = clip.jobIds.flatMap((id) => {
+      const job = ctx.clipJobs.get(id)
+      return job ? [job] : []
+    })
+    const chosen = clip.pick ? (takes.find((t) => t.id === clip.pick!.jobId) ?? null) : null
+    const auto = chosen ? null : ([...takes].reverse().find((t) => t.status === 'done' && t.videos[0] !== undefined) ?? null)
+    const picked = chosen ?? auto
+    const pick: VideoClipPick | null = chosen ? clip.pick : auto ? { jobId: auto.id, video: 0 } : null
+    const ready = picked !== null && pick !== null && picked.status === 'done' && picked.videos[pick.video] !== undefined
+    const stale = picked !== null && (fp === null || clipFingerprint(picked.prompt, picked.referenceAssetIds) !== fp)
+    const active = takes.some((t) => (t.status === 'queued' || t.status === 'running') && !isStaleVideoJob(t, ctx.now))
+    return { stored: clip, prompt, images, fp, takes, pick, pickAuto: auto !== null, picked, ready, stale, active }
+  })
+}
 
 /** Dòng + ngữ cảnh → trạng thái (dấu, đã duyệt, "đã đổi", khung storyboard, ảnh Muse). */
 function stateOf(row: VideoProjectRow, ctx: ProjectContext): ProjectState {
@@ -255,6 +372,8 @@ function stateOf(row: VideoProjectRow, ctx: ProjectContext): ProjectState {
   // Storyboard đã duyệt → khung cảnh 1 là ảnh số 1 gửi Muse (khi còn `ready`).
   const openingFrame = storyboardApproved ? (frames[0]?.stored.assetId ?? null) : null
   const museImages = pickMuseImages({ ...imageInput, openingFrame })
+  const parts = script ? promptPartsOf(row.promptParts, script.scenes.length, story?.cast.length ?? 0) : null
+  const clips = clipStatesOf(row, brief, story, script, frames, storyboardApproved, imageInput, parts, ctx)
   const fp: Fingerprints = {
     ...base,
     characters,
@@ -273,6 +392,9 @@ function stateOf(row: VideoProjectRow, ctx: ProjectContext): ProjectState {
     ctx,
     imageInput,
     frames,
+    parts,
+    clips,
+    storyboardApproved,
     museImages,
     fp,
     approved: {
@@ -296,7 +418,7 @@ function stateOf(row: VideoProjectRow, ctx: ProjectContext): ProjectState {
 export async function stateOfRow(db: DbExecutor, row: VideoProjectRow): Promise<ProjectState> {
   const brief = parseStored(VideoBriefDraft, row.brief) ?? VIDEO_BRIEF_DRAFT_DEFAULT
   const script = parseStored(VideoScriptDraft, row.script)
-  return stateOf(row, await contextOf(db, brief, linksOf(row.characterLinks), storedFramesOf(row, script)))
+  return stateOf(row, await contextOf(db, row.id, brief, linksOf(row.characterLinks), storedFramesOf(row, script), storedClipsOf(row, script)))
 }
 
 const titleOf = (brief: BriefDraft, story: StoryDraft | null) => story?.title.trim() || brief.productName.trim() || VIDEO_PROJECT_UNTITLED
@@ -323,6 +445,20 @@ function toDto(state: ProjectState): VideoProjectDto {
         stale: f.stale,
         refs: f.refs.map(museImageDto),
       })),
+    },
+    clips: {
+      scenes: state.clips.map((c, index) => ({
+        index,
+        prompt: c.prompt,
+        promptManual: c.stored.prompt !== null,
+        images: c.images.map(museImageDto),
+        takes: c.takes.map((t) => toVideoJobDto(t, ctx.now, ctx.jobImages)),
+        pick: c.pick,
+        checked: c.pick !== null && !c.pickAuto && c.stored.checked,
+        stale: c.stale,
+        ready: c.ready,
+      })),
+      montages: ctx.montages.map((m) => toVideoJobDto(m, ctx.now)),
     },
     revision: row.revision,
     approved: state.approved,
@@ -552,6 +688,7 @@ export async function patchVideoProject(
     values.script = script
     if (state.script === null) values.scriptBasedOn = fp.story
     values.storyboard = storyboardFor(state, script)
+    values.clips = clipsFor(state, script)
   }
   if (input.prompt !== undefined) {
     values.prompt = input.prompt
@@ -560,7 +697,7 @@ export async function patchVideoProject(
     if (state.row.prompt === null) {
       const links = (values.characterLinks as VideoCharacterLinks | undefined) ?? state.links
       const next = { ...state.row, ...values, brief, story, script, characterLinks: links }
-      const ctx = await contextOf(deps.db, brief, links, storedFramesOf(next, script))
+      const ctx = await contextOf(deps.db, next.id, brief, links, storedFramesOf(next, script), storedClipsOf(next, script))
       values.promptBasedOn = stateOf(next, ctx).fp.prompt
     }
   }
@@ -570,6 +707,11 @@ export async function patchVideoProject(
 /** Story 10.5: khung storyboard khớp số cảnh của kịch bản sắp ghi (khung đi theo vị trí; phần bị cắt rời khỏi dự án). */
 function storyboardFor(state: ProjectState, script: ScriptDraft | null): { frames: StoredFrame[] } {
   return { frames: fitFrames(framesOf(state.row.storyboard), script?.scenes.length ?? 0) }
+}
+
+/** Story 10.6: clip khớp số cảnh của kịch bản sắp ghi (clip đi theo vị trí; lượt của cảnh bị cắt rời khỏi dự án). */
+function clipsFor(state: ProjectState, script: ScriptDraft | null): { scenes: StoredClip[] } {
+  return { scenes: fitClips(clipsOf(state.row.clips), script?.scenes.length ?? 0) }
 }
 
 /** Kịch bản nháp → bản chặt để duyệt: chuẩn hoá mốc giây, thiếu phương án mở đầu thì lấy cảnh 1, người nói vào `onScreen`. */
@@ -725,6 +867,7 @@ export async function restoreVideoProjectVersion(deps: ProjectDeps, id: string, 
   return writeRow(deps, state.row, {
     script: version.content,
     storyboard: storyboardFor(state, version.content),
+    clips: clipsFor(state, version.content),
     ...(state.script === null ? { scriptBasedOn: state.fp.story } : {}),
     scriptVersions: pushVersions(state.scriptVersions, state.script, { source: 'restore', feedback: '', content: version.content }, now),
     approvals: withoutApproval(state.approvals, 'script'),
@@ -820,6 +963,7 @@ export async function writeProjectScript(deps: ProjectAiDeps, id: string, input:
     script: content,
     scriptBasedOn: state.fp.story,
     storyboard: storyboardFor(state, content),
+    clips: clipsFor(state, content),
     scriptVersions: pushVersions(state.scriptVersions, state.script, { source: revise ? 'revise' : 'ai', feedback: revise ? feedback : '', content }, now),
     approvals: withoutApproval(state.approvals, 'script'),
   })
@@ -838,7 +982,8 @@ function castForPrompt(state: ProjectState, cast: readonly VideoCastMember[]): V
 /**
  * "Ghép từ kịch bản" (`studio_prompt`): kịch bản đã duyệt + dàn vai → model chữ dịch từng cảnh + mô tả từng vai sang tiếng
  * Anh (không thấy lời) → server ghép prompt Muse. Số cảnh / số vai lệch → 502. Ghi prompt, `prompt_based_on` = dấu kịch
- * bản, `prompt_manual = false`.
+ * bản, `prompt_manual = false`. Story 10.6: lưu thêm phần model trả (`prompt_parts`) để ghép prompt từng cảnh, và xoá mọi
+ * bản sửa tay prompt cảnh.
  */
 export async function writeProjectPrompt(deps: ProjectAiDeps, id: string, input: VideoAiRequest, signal: AbortSignal): Promise<VideoProjectDto> {
   const state = await loadState(deps.db, id, input.revision)
@@ -862,10 +1007,13 @@ export async function writeProjectPrompt(deps: ProjectAiDeps, id: string, input:
   })
   const scenes = parseVideoScenesOutput(res.text, script.scenes.length, cast.length)
   if (!scenes) throw aiEmpty('ghép được prompt')
+  const clips = state.clips.map((c) => ({ ...c.stored, prompt: null }))
   return writeRow({ db: deps.db, now: deps.now }, state.row, {
     prompt: assembleMusePrompt({ brief, script, cast, scenes, images }),
     promptBasedOn: state.fp.prompt,
     promptManual: false,
+    promptParts: scenes,
+    clips: { scenes: clips },
   })
 }
 
@@ -874,12 +1022,14 @@ export async function writeProjectPrompt(deps: ProjectAiDeps, id: string, input:
 const projectInvalid = (message: string) => invalid(['projectId'], message)
 
 /**
- * "Tạo nhanh 1 lần": cần kịch bản + nhân vật đã duyệt (không "đã đổi"), prompt có và không "đã đổi"; không thì 400 path
+ * "Tạo nhanh 1 lần" (Story 10.6: chỉ video ≤ `VIDEO_ONE_SHOT_MAX_SEC`, dài hơn → 400 path `projectId`): cần kịch bản + nhân vật đã duyệt (không "đã đổi"), prompt có và không "đã đổi"; không thì 400 path
  * `projectId`. Server lấy prompt, brief, kịch bản, khung hình, thời lượng, ảnh gửi Muse (`museImages`, Story 10.4) rồi đi đúng
  * luồng `createVideoJob` (kiểm ảnh, phiên Muse, số video đang chạy); job lưu `project_id`.
  */
 export async function createProjectVideoJob(deps: StudioDeps, projectId: string): Promise<VideoJobDto> {
   const state = await stateOfRow(deps.db, await loadRow(deps.db, projectId))
+  // Story 10.6: Muse chỉ tạo một clip ≤ 30 giây — video dài hơn đi đường từng cảnh rồi ghép.
+  if (state.brief.durationSec > VIDEO_ONE_SHOT_MAX_SEC) throw projectInvalid(VIDEO_ONE_SHOT_TOO_LONG)
   if (!state.approved.script || state.stale.script) throw projectInvalid('Duyệt kịch bản trước khi tạo video')
   if (!state.approved.characters || state.stale.characters) throw projectInvalid('Duyệt nhân vật trước khi tạo video')
   const prompt = state.row.prompt?.trim() ?? ''

@@ -66,6 +66,9 @@ export const FAKE_JPEG = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 
 /** Đầu file WebP (RIFF....WEBP). */
 export const FAKE_WEBP = Buffer.concat([Buffer.from('RIFF'), Buffer.from([0x1a, 0, 0, 0]), Buffer.from('WEBPVP8 '), Buffer.alloc(14)])
 
+/** Story 10.6: độ dài (giây) Cloudinary giả báo cho mọi video upload. */
+export const FAKE_VIDEO_DURATION_SEC = 6.2
+
 /** Story 10.1: video MP4 / MOV (hộp `ftyp` ở byte 4) hoặc WebM (EBML) theo magic bytes; không phải video → `undefined`. */
 function sniffVideo(data: Buffer): string | undefined {
   if (data.length >= 12 && data.toString('latin1', 4, 8) === 'ftyp') return data.toString('latin1', 8, 10) === 'qt' ? 'mov' : 'mp4'
@@ -172,6 +175,8 @@ export function createFakeCloudinary(options: FakeCloudinaryOptions): FakeCloudi
         type,
         bytes: data.length,
         ...(format ? { format, width, height } : {}),
+        // Story 10.6: Cloudinary báo độ dài video (giây) — bản giả trả `FAKE_VIDEO_DURATION_SEC`.
+        ...(resourceType === 'video' ? { duration: FAKE_VIDEO_DURATION_SEC } : {}),
         url: url.replace('https://', 'http://'),
         secure_url: url,
       })

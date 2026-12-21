@@ -3,6 +3,8 @@
 // - `loggedIn` / `validOtp` / `nextGenerate` (`ok` | `timeout` | `not_logged_in` | `muse_error` | `no_files` | `hang`)
 //   điều khiển kết quả; `requests` ghi lại mọi lời gọi (body đã parse, không có token).
 // - `failNext('network' | <status>)`: lời gọi kế tiếp lỗi mạng hoặc trả status đó.
+// - Story 10.6: `POST /concat` — `nextConcat` (`ok` | `failed` | `bad_url`) điều khiển kết quả; thành công → `video-1.mp4` trong
+//   thư mục của job ghép + `durationSec` = `concatDurationSec`. Đã có file → trả lại file cũ.
 export interface FakeStudioRequest {
   method: string
   path: string
@@ -10,6 +12,7 @@ export interface FakeStudioRequest {
 }
 
 export type FakeGenerateMode = 'ok' | 'timeout' | 'not_logged_in' | 'muse_error' | 'no_files' | 'hang'
+export type FakeConcatMode = 'ok' | 'failed' | 'bad_url' | 'clip_gone'
 
 export interface FakeVideoStudio {
   fetch: typeof fetch
@@ -22,6 +25,9 @@ export interface FakeVideoStudio {
   nextGenerate: FakeGenerateMode
   /** Số video mỗi lượt tạo thành công. */
   videosPerJob: number
+  nextConcat: FakeConcatMode
+  /** Độ dài video ghép trả về. */
+  concatDurationSec: number
   failNext(failure: 'network' | number): void
 }
 
@@ -46,6 +52,8 @@ export function createFakeVideoStudio(options: { token?: string; url?: string } 
     pending: null,
     nextGenerate: 'ok',
     videosPerJob: 1,
+    nextConcat: 'ok',
+    concatDurationSec: 29.5,
     failNext(failure) {
       failures.push(failure)
     },
@@ -111,6 +119,21 @@ export function createFakeVideoStudio(options: { token?: string; url?: string } 
       for (let i = 1; i <= state.videosPerJob; i++) files.set(`video-${i}.mp4`, Buffer.concat([FAKE_MP4, Buffer.from([i])]))
       state.files.set(jobRef, files)
       return json(200, { sessionId: 's', files: [...files].map(([name, data]) => ({ name, bytes: data.length })), downloadErrors: 0, reused: false })
+    }
+    if (method === 'POST' && path === '/concat') {
+      const { jobRef, clips } = body as { jobRef: string; clips: { url: string }[] }
+      const existing = state.files.get(jobRef)
+      if (existing?.size) {
+        return json(200, { files: [...existing].map(([name, data]) => ({ name, bytes: data.length })), durationSec: state.concatDurationSec })
+      }
+      const mode = state.nextConcat
+      state.nextConcat = 'ok'
+      if (mode === 'failed') return err(502, 'CONCAT_FAILED')
+      if (mode === 'clip_gone') return err(400, 'CLIP_UNAVAILABLE')
+      if (mode === 'bad_url' || !Array.isArray(clips) || clips.length < 2 || clips.some((c) => !c.url.startsWith('https://'))) return err(400, 'INVALID_REQUEST')
+      const data = Buffer.concat([FAKE_MP4, Buffer.from(`concat:${clips.length}`)])
+      state.files.set(jobRef, new Map([['video-1.mp4', data]]))
+      return json(200, { files: [{ name: 'video-1.mp4', bytes: data.length }], durationSec: state.concatDurationSec })
     }
     const file = /^\/files\/([^/]+)\/([^/]+)$/.exec(path)
     if (method === 'GET' && file) {

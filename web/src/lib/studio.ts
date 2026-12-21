@@ -7,6 +7,8 @@
 // Phần thuần (nhãn, polling, URL tải, body, tên dự án của job) tách khỏi hook để test được (studio.test.ts).
 // Story 10.4: ảnh tham khảo của dự án chỉ còn vai trò sản phẩm / phong cách (nhân vật lấy từ thư viện ở bước 3); video
 // tạo từ dự án gửi ảnh `museImages` (khác `brief.references`) → "Tạo lại" bỏ brief / kịch bản khi ảnh không khớp.
+// Story 10.6: video tới 60 giây — một lần (Tự viết prompt / Tạo lại / Tạo nhanh) chỉ tới `VIDEO_ONE_SHOT_MAX_SEC`; video
+// ghép (`montage`) hiện trong thư viện với nhãn "Video ghép", không "Tạo lại" (ghép lại ở màn dự án).
 import {
   StudioStatusResponse,
   VIDEO_ASPECT_LABEL,
@@ -14,6 +16,7 @@ import {
   VIDEO_DURATIONS,
   VIDEO_FORMAT_LABEL,
   VIDEO_FORMATS,
+  VIDEO_ONE_SHOT_MAX_SEC,
   VIDEO_PROMPT_MAX,
   VIDEO_PROMPT_MIN,
   VIDEO_REFERENCE_MAX,
@@ -47,6 +50,10 @@ export const STUDIO_POLL_MS = 5_000
 
 export const ASPECT_OPTIONS: { id: VideoAspect; label: string }[] = VIDEO_ASPECTS.map((id) => ({ id, label: VIDEO_ASPECT_LABEL[id] }))
 export const DURATION_OPTIONS: { id: `${VideoDuration}`; label: string }[] = VIDEO_DURATIONS.map((d) => ({ id: `${d}`, label: `${d} giây` }))
+/** Story 10.6: thời lượng tạo được trong một lần (thẻ Tự viết prompt). */
+export const ONE_SHOT_DURATION_OPTIONS = DURATION_OPTIONS.filter((o) => Number(o.id) <= VIDEO_ONE_SHOT_MAX_SEC)
+/** Story 10.6: thời lượng này còn "Tạo nhanh 1 lần" được không. */
+export const oneShotAllowed = (durationSec: number) => durationSec <= VIDEO_ONE_SHOT_MAX_SEC
 export const FORMAT_OPTIONS = VIDEO_FORMATS.map((f) => ({ value: f, label: VIDEO_FORMAT_LABEL[f] }))
 export const VOICE_OPTIONS: { id: VideoVoice; label: string }[] = VIDEO_VOICES.map((id) => ({ id, label: VIDEO_VOICE_LABEL[id] }))
 export const ROLE_OPTIONS = VIDEO_REFERENCE_ROLES.map((r) => ({ value: r, label: VIDEO_REFERENCE_ROLE_LABEL[r] }))
@@ -98,9 +105,12 @@ export function videoFileName(job: Pick<VideoJobDto, 'createdAt'>, index: number
   return `xuong-video-${job.createdAt.slice(0, 10)}-${index + 1}.${format || 'mp4'}`
 }
 
+/** Giây dễ đọc: `29,5 giây`, `30 giây`. */
+export const secondsText = (n: number) => `${String(Math.round(n * 10) / 10).replace('.', ',')} giây`
+
 /** Dòng phụ dưới video: (kiểu video ·) khung · thời lượng · số ảnh tham khảo. */
 export function jobMeta(job: Pick<VideoJobDto, 'aspect' | 'durationSec' | 'referenceCount'> & { brief?: Pick<NonNullable<VideoJobDto['brief']>, 'format'> | null }): string {
-  const parts = [job.aspect, `${job.durationSec} giây`]
+  const parts = [job.aspect, secondsText(job.durationSec)]
   if (job.brief) parts.unshift(VIDEO_FORMAT_LABEL[job.brief.format])
   if (job.referenceCount) parts.push(`${job.referenceCount} ảnh tham khảo`)
   return parts.join(' · ')
@@ -178,18 +188,22 @@ export function manualJobBody(draft: ManualDraft): CreateVideoJobRequest {
  */
 export function recreateJobBody(job: VideoJobDto): CreateVideoJobRequest {
   const ids = job.references.map((r) => r.assetId)
+  const durationSec = VIDEO_DURATIONS.find((d) => d === job.durationSec) ?? 15
   const briefRefs = job.brief?.references.map((r) => r.assetId) ?? []
   const brief = job.brief && briefRefs.length === ids.length && briefRefs.every((id, i) => id === ids[i]) ? job.brief : null
   return {
     ...(job.idea ? { idea: job.idea } : {}),
     prompt: job.prompt,
     aspect: job.aspect,
-    durationSec: job.durationSec,
+    durationSec,
     referenceAssetIds: ids,
     ...(brief ? { brief } : {}),
     ...(brief && job.script ? { script: job.script } : {}),
   }
 }
+
+/** Story 10.6: chỉ video tạo một lần (≤ 30 giây) mới "Tạo lại" được; video ghép ghép lại ở màn dự án. */
+export const canRecreateJob = (job: Pick<VideoJobDto, 'kind' | 'durationSec'>) => job.kind === 'full' && oneShotAllowed(job.durationSec)
 
 /** Video cũ (không thuộc dự án) có cả brief lẫn kịch bản → "Dùng lại kịch bản" tạo dự án từ nó. */
 export const canReuseScript = (job: Pick<VideoJobDto, 'brief' | 'script' | 'projectId'>) => job.projectId === null && job.brief !== null && job.script !== null

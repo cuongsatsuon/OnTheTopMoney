@@ -1078,6 +1078,12 @@ xoá phiên đã lưu. Phiên hết hạn → job báo "Chưa đăng nhập Muse
 - Video xong được upload lên Cloudinary (`resource_type: video`, thư mục `<CLOUDINARY_FOLDER>/public/`, tối đa 100 MB mỗi
   file); xoá ở Thư viện thì xoá cả file Cloudinary. Lượt dọn file mồ côi (mục 5) không quét video.
 - File tạm ở sidecar bị xoá ngay sau khi lên Cloudinary; thư mục sót (job lỗi giữa chừng) tự dọn sau 3 ngày.
+- Video từng cảnh rồi ghép (Story 10.6): mỗi cảnh một clip Muse (job riêng, chạy lần lượt qua cùng hàng chờ, tối đa 12
+  clip chờ / đang tạo); video 60 giây ≈ 8–12 lượt Muse, mỗi lượt vài phút. "Ghép video" không tốn lượt Muse: sidecar tải
+  các clip đã chọn từ Cloudinary (chỉ https, host trong `VIDEO_STUDIO_FETCH_HOSTS`, mặc định `res.cloudinary.com`), chuẩn
+  hoá (720×1280 / 720×720 / 1280×720, 30 fps, H.264 + AAC) và nối bằng ffmpeg (có sẵn trong image), rồi worker upload
+  video ghép lên Cloudinary. ffmpeg lỗi → thử lại 1 lần rồi báo "Chưa ghép được video"; clip nguồn đã xoá → "Clip của một
+  cảnh không còn". Log sidecar `ghép video lỗi: <mã>` không in URL. Job chờ quá 4 giờ bị chốt lỗi.
 - Gỡ hẳn: bỏ `studio` khỏi `COMPOSE_PROFILES`, xoá hai biến, `docker compose up -d --remove-orphans`; xoá phiên Muse:
   `docker volume rm ottm_video_studio_data` (sau khi container đã dừng).
 - Cập nhật client Muse: sửa commit trong `video-studio/pyproject.toml`, sinh lại `video-studio/requirements.lock` (lệnh ở

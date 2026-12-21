@@ -9,6 +9,8 @@
 //   một thao tác), duyệt / Giữ nguyên như các bước khác; Video chỉ mở khi nhân vật đã duyệt.
 // - Story 10.5: bước "4 Storyboard" (tuỳ chọn, mở cùng lúc với Video) — tạo / tạo lại / sửa / chọn khung đầu từng cảnh;
 //   còn ô khung đang tạo → hỏi lại dự án mỗi `STORYBOARD_POLL_MS` (bỏ bản hỏi lại có `revision` cũ hơn bản đang giữ).
+// - Story 10.6: bước 5 "Từng cảnh rồi ghép" — tạo clip cảnh, chọn bản, sửa prompt cảnh, tick "Đạt", ghép video; còn clip /
+//   video ghép đang chờ / đang tạo → hỏi lại dự án mỗi `CLIPS_POLL_MS`. Mọi thao tác thay cache dự án bằng DTO trả về.
 import {
   VIDEO_CAST_KEYS,
   VIDEO_CAST_MAX,
@@ -18,6 +20,8 @@ import {
   VIDEO_SYLLABLES_PER_SEC,
   VideoProjectDto,
   type VideoAspect,
+  type VideoJobDto,
+  type VideoSceneClipDto,
   type VideoMuseImage,
   OPENING_FRAME_LABEL,
   countSyllables,
@@ -157,6 +161,54 @@ export function storyboardPollInterval(p: FramesHolder | undefined): number | fa
   return p.storyboard.frames.some((f) => f.image?.status === 'pending' || f.candidates.some((c) => c.status === 'pending')) ? STORYBOARD_POLL_MS : false
 }
 
+/* ---------- Story 10.6: từng cảnh rồi ghép ---------- */
+
+/** Còn clip cảnh / video ghép đang chờ / đang tạo → hỏi lại dự án mỗi 5 giây. */
+export const CLIPS_POLL_MS = 5_000
+
+type ClipsHolder = Pick<VideoProjectDto, 'clips'>
+
+const activeJob = (j: Pick<VideoJobDto, 'status'>) => j.status === 'queued' || j.status === 'running'
+
+/** Cảnh còn lượt đang chờ / đang tạo. */
+export const clipActive = (clip: Pick<VideoSceneClipDto, 'takes'>) => clip.takes.some(activeJob)
+
+/** `refetchInterval` phần clip: còn clip / video ghép đang chạy → `CLIPS_POLL_MS`, không thì tắt. */
+export function clipsPollInterval(p: ClipsHolder | undefined): number | false {
+  if (!p) return false
+  return p.clips.scenes.some(clipActive) || p.clips.montages.some(activeJob) ? CLIPS_POLL_MS : false
+}
+
+/** `refetchInterval` của dự án: khung đang tạo (3 giây) ưu tiên, rồi clip / video ghép đang chạy (5 giây). */
+export function projectPollInterval(p: (FramesHolder & ClipsHolder) | undefined): number | false {
+  return storyboardPollInterval(p) || clipsPollInterval(p)
+}
+
+/** Cảnh cần "Tạo clip cho N cảnh còn thiếu": chưa có clip đã chọn và không còn lượt đang chạy. */
+export const clipsToGenerate = (p: ClipsHolder): number[] => p.clips.scenes.filter((c) => !c.ready && !clipActive(c)).map((c) => c.index)
+
+/** Trạng thái nút "Ghép video": mọi cảnh có clip đã chọn (≥ 2 cảnh); cảnh chưa tick / clip cũ chỉ là cảnh báo. */
+export function montageState(p: ClipsHolder): { ready: boolean; missing: number[]; unchecked: number[]; stale: number[]; running: boolean } {
+  const scenes = p.clips.scenes
+  return {
+    ready: scenes.length >= 2 && scenes.every((c) => c.ready),
+    missing: scenes.filter((c) => !c.ready).map((c) => c.index),
+    unchecked: scenes.filter((c) => c.ready && !c.checked).map((c) => c.index),
+    stale: scenes.filter((c) => c.ready && c.stale).map((c) => c.index),
+    running: p.clips.montages.some(activeJob),
+  }
+}
+
+/** Danh sách cảnh dễ đọc: "1, 3, 4" (1-based). */
+export const sceneListText = (indexes: readonly number[]) => indexes.map((i) => i + 1).join(', ')
+
+/** Câu trạng thái một lượt clip (chờ / đang tạo); xong hoặc lỗi → `null` (thẻ hiện video / câu lỗi). */
+export function takeStatusText(job: Pick<VideoJobDto, 'status'>): string | null {
+  if (job.status === 'queued') return 'Đang chờ tới lượt…'
+  if (job.status === 'running') return 'Muse đang tạo clip… thường mất vài phút'
+  return null
+}
+
 /** Cảnh cần "Tạo khung cho N cảnh còn thiếu": chưa có khung hoặc khung lỗi (không tính khung đang tạo). */
 export const framesToGenerate = (p: FramesHolder): number[] =>
   p.storyboard.frames.filter((f) => f.image === null || f.image.status === 'failed').map((f) => f.index)
@@ -183,7 +235,8 @@ export const FRAME_ASPECT_CLASS: Record<VideoAspect, string> = {
 
 /**
  * Một dự án (`staleTime: Infinity`: bản trên màn chỉ đổi qua lưu / thao tác / 409 — không tự tải lại khi quay lại tab).
- * Story 10.5: còn khung đang tạo → hỏi lại mỗi `STORYBOARD_POLL_MS`.
+ * Story 10.5: còn khung đang tạo → hỏi lại mỗi `STORYBOARD_POLL_MS`. Story 10.6: còn clip / video ghép đang chạy → mỗi
+ * `CLIPS_POLL_MS`.
  */
 export function useVideoProject(id: string) {
   return useQuery({
@@ -191,7 +244,7 @@ export function useVideoProject(id: string) {
     queryFn: ({ signal }) => apiFetch(`/studio/projects/${id}`, { schema: VideoProjectDto, signal }),
     staleTime: Infinity,
     refetchOnWindowFocus: false,
-    refetchInterval: (q) => storyboardPollInterval(q.state.data),
+    refetchInterval: (q) => projectPollInterval(q.state.data),
   })
 }
 
@@ -390,6 +443,21 @@ export function useProjectEditor(id: string, notify: (msg: string) => void) {
       run('action', (revision, signal) => post(`/storyboard/frames/${index}/edit`, { revision, instruction: instruction.trim() }, signal)),
     /** Story 10.5: chọn một phương án làm khung. */
     pickFrame: (index: number, assetId: string) => run('action', (revision, signal) => post(`/storyboard/frames/${index}/pick`, { revision, assetId }, signal)),
+    /** Story 10.6: "Tạo clip" / "Tạo lại" / "Tạo clip cho N cảnh còn thiếu" (index cảnh 0-based). */
+    clips: (scenes: number[]) => run('action', (revision, signal) => post('/clips', { revision, scenes }, signal)),
+    /** Story 10.6: chọn một video của một lượt làm clip của cảnh. */
+    pickClip: (index: number, jobId: string, video: number) => run('action', (revision, signal) => post(`/clips/${index}/pick`, { revision, jobId, video }, signal)),
+    /** Story 10.6: lưu bản sửa tay prompt cảnh (`null` = dùng lại bản ghép). */
+    clipPrompt: (index: number, prompt: string | null) =>
+      run('action', (revision, signal) => post(`/clips/${index}/prompt`, { revision, prompt: prompt === null ? null : prompt.trim() }, signal)),
+    /** Story 10.6: tick / bỏ tick "Đạt". */
+    checkClip: (index: number, checked: boolean) => run('action', (revision, signal) => post(`/clips/${index}/check`, { revision, checked }, signal)),
+    /** Story 10.6: "Ghép video" — video ghép cũng hiện ở Thư viện. */
+    montage: async () => {
+      const res = await run('action', (revision, signal) => post('/montage', { revision }, signal))
+      if (res) void qc.invalidateQueries({ queryKey: STUDIO_JOBS_KEY })
+      return res
+    },
     /** Story 10.4: gắn / bỏ nhân vật cho vai (thay cả bảng `characterLinks`). */
     link: (links: VideoCharacterLinks) =>
       run('action', (revision, signal) =>

@@ -2,7 +2,7 @@
 title: 'Story 10.6 — Video từng cảnh + ghép: mỗi cảnh một clip Muse (prompt + ảnh riêng của cảnh), chọn bản đạt, tạo lại cảnh hỏng, ghép bằng ffmpeg trong sidecar; video tới 60 giây'
 type: 'feature'
 created: '2026-12-21'
-status: 'approved'
+status: 'done'
 route: 'dispatch'
 baseline_commit: '6445052'
 context:
@@ -270,13 +270,13 @@ context:
 ## Tasks & Acceptance
 
 **Execution:**
-- [ ] Shared: thời lượng 45 / 60, 12 cảnh, hợp đồng clip / montage, `pickSceneImages`.
-- [ ] AI: `prompt_parts`, `assembleScenePrompt`, token theo số cảnh + test.
-- [ ] Sidecar: ffmpeg, `/concat`, danh sách host, test.
-- [ ] Server: migration, clip cảnh, ghép, hàng `studio.concat`, giới hạn, lọc thư viện, sweep + test.
-- [ ] Web: bước 5 hai cách, thẻ cảnh, ghép, thời lượng mới + test helper.
-- [ ] `deferred-work.md`: đóng mục 10.6, ghi video dài (tới 5 phút) là story riêng chờ T4 / T5, cùng việc còn lại.
-- [ ] `sprint-status.yaml`: `10-6-video-từng-cảnh-ghép` → done.
+- [x] Shared: thời lượng 45 / 60, 12 cảnh, hợp đồng clip / montage, `pickSceneImages`.
+- [x] AI: `prompt_parts`, `assembleScenePrompt`, token theo số cảnh + test.
+- [x] Sidecar: ffmpeg, `/concat`, danh sách host, test.
+- [x] Server: migration, clip cảnh, ghép, hàng `studio.concat`, giới hạn, lọc thư viện, sweep + test.
+- [x] Web: bước 5 hai cách, thẻ cảnh, ghép, thời lượng mới + test helper.
+- [x] `deferred-work.md`: đóng mục 10.6, ghi video dài (tới 5 phút) là story riêng chờ T4 / T5, cùng việc còn lại.
+- [x] `sprint-status.yaml`: `10-6-video-từng-cảnh-ghép` → done.
 
 **Acceptance Criteria:**
 - Given dự án 30 giây đã ghép prompt, when bấm "Tạo clip cho 5 cảnh còn thiếu", then 5 clip chạy lần lượt, mỗi clip có đúng lời của cảnh đó và ảnh của cảnh đó, và hiện trong thẻ cảnh để xem.
@@ -284,6 +284,40 @@ context:
 - Given mọi cảnh có clip đã chọn, when bấm Ghép video, then có một video liền mạch đúng thứ tự cảnh, đúng khung hình, còn tiếng, hiện ở bước 5 và Thư viện video.
 - Given brief 60 giây, then AI viết được tới 12 cảnh, Tạo nhanh bị khoá, và Từng cảnh rồi ghép chạy đủ.
 - Given `npm run check` và pytest của sidecar, then đều đạt.
+
+## Implementation Notes
+
+**Migration:** `npm run db:generate -w server` sinh đúng một file `server/drizzle/0053_bouncy_toxin.sql`:
+- `video_projects.prompt_parts jsonb` (null được), `video_projects.clips jsonb not null default '{"scenes":[]}'`;
+- `video_jobs.kind text not null default 'full'`, `video_jobs.scene_index integer`, `video_jobs.clips jsonb`;
+- bỏ check thời lượng cũ, thêm `video_jobs_kind_check`, `video_jobs_duration_check` mới (`scene` → 1–8 giây, còn lại ∈ 5 / 10 / 15 / 20 / 30 / 45 / 60) và `video_jobs_scene_index_check` (`(kind = 'scene') = (scene_index is not null)`). Đã đọc lại SQL: đúng thứ tự drop → add.
+
+**Kết quả:**
+- `npm run check`: thoát 0 — typecheck sạch; lint chỉ còn cảnh báo cũ (`ui.tsx`, `BrandProfileForm.tsx`, `PageDetail.tsx`); depcruise không vi phạm; server 89 file / 1827 test, web 27 file / 397 test.
+- Sidecar `.venv/bin/python -m pytest -q`: 99 passed, 1 warning (trước 67) — có test ffmpeg thật (máy dev có ffmpeg ở `/opt/homebrew/bin`).
+- Sau sửa review: `npm run check` thoát 0 — server 89 file / 1828 test, web 27 file / 397 test, depcruise không vi phạm, lint chỉ cảnh báo cũ; sidecar pytest 102 passed, 1 warning.
+
+**Quyết định không có sẵn trong spec:**
+- `VideoJobDto.durationSec` thành số dương bất kỳ (job `scene` 1–8 giây, video ghép báo độ dài thật). Hàng `montage` lưu `brief.durationSec` (để qua check), DTO lấy độ dài ffprobe ở `videos[0].durationSec` khi đã xong. Video Cloudinary lưu thêm `durationSec` (trường `duration` của Cloudinary) — thẻ cảnh hiện độ dài thật của từng clip (T3).
+- Tự viết prompt + "Tạo lại" ở Thư viện chỉ tới 30 giây (`CreateVideoJobPromptRequest` refine, web dùng `ONE_SHOT_DURATION_OPTIONS`). Nút "Tạo lại" ẩn với video ghép, clip cảnh và video > 30 giây (`canRecreateJob`).
+- Giây của job `scene` = `ceil(endSec − startSec)` kẹp 1–8 (`sceneJobSeconds`). Prompt job `scene` gửi Muse: dòng "Format: vertical 9:16 video." không kèm thời lượng cả video — câu "One continuous shot, about N seconds." nằm trong prompt cảnh.
+- `assembleScenePrompt` khi quá dài bớt lần lượt: look → mô tả vai → câu cảnh (giữ ≥ 60 ký tự); lời không bao giờ bị cắt. Chỉ mô tả vai có mặt / người nói của cảnh. `VIDEO_PROMPT_MAX_OUTPUT_TOKENS` = 1.000 + 12 × 250, `VIDEO_SCRIPT_MAX_OUTPUT_TOKENS` = 1.250 + (12 + 3) × 250.
+- `pickSceneImages`: khung đầu của cảnh (chỉ khi storyboard đã duyệt và khung `ready`, nhãn "Khung đầu cảnh n") → SP mặt trước (không bộ SP thì ảnh `product` đầu tiên của brief) → chân dung người nói → vai khác trong cảnh → cận nhãn; tối đa `VIDEO_REFERENCE_MAX`, bỏ trùng.
+- Tự chọn bản đầu (sửa sau review): worker KHÔNG ghi dự án — ghi `revision` từ worker làm lượt AI dài của người dùng (ghép lại prompt, viết kịch bản, khung storyboard) 409 và mất kết quả đã trả tiền. Bản chọn hiệu lực suy ra khi đọc (`clipStatesOf`): bản người dùng chọn nếu lượt còn, không thì video 0 của lượt `done` CŨ NHẤT còn video (ổn định khi lượt mới xong sau). DTO `pick` là bản hiệu lực; `ready` / `stale` / tick / ghép đều dùng nó. Tick "Đạt" lưu luôn bản tự chọn thành bản chọn; bản tự chọn luôn `checked: false`. Cảnh có bản người dùng chọn mà bản đó mất video → không tự đổi (người dùng chọn lượt mới). Web hỏi lại mỗi 5 giây khi còn clip / video ghép đang chạy; cùng `revision` vẫn nhận (chỉ bỏ bản cũ hơn).
+- `handleGenerateJob` / `handleConcatJob`: đã ghi `done` thì không gì sau đó rơi vào nhánh xoá video đã upload / chốt `failed` (cờ `committed`).
+- "Tạo clip" bị chặn → câu lỗi theo thứ tự bước (`sceneClipsBlocker` ở shared, dùng chung server 400 path `clips` và nút web): chưa duyệt kịch bản / kịch bản cũ / chưa duyệt nhân vật / chưa ghép prompt / prompt cũ.
+- Lượt thứ 4 đẩy lượt cũ nhất ra; nếu đó là lượt đang chọn → bỏ chọn và bỏ tick. Đổi sang bản khác → bỏ tick "Đạt"; chọn lại đúng bản đang chọn giữ tick.
+- "Tạo clip": cảnh đang chạy bị bỏ qua lặng lẽ (không ghi gì thì không tăng `revision`); trần 12 clip `scene` đang chờ / đang tạo tính chung mọi dự án, riêng với trần 3 video thường. Một transaction cho mọi cảnh (khoá bảng job, kiểm trần, chèn job, ghi `clips` có kiểm `revision`, gửi `studio.generate`).
+- "Ghép video" không tăng `revision` (chỉ kiểm, `for update`), cần ≥ 2 cảnh (sidecar nhận 2–12), không cần đăng nhập Muse (`studioPreflight(…, needsMuse=false)`), tính vào trần 3 video thường. Cảnh chưa tick "Đạt" không chặn — web chỉ nhắc.
+- `studio.concat` thử lại: `CONCAT_FAILED` / sidecar không với tới / server hết giờ chờ, còn lượt → trả job về `queued`, KHÔNG xoá file ở sidecar, ném `ConcatRetry`; pg-boss chạy lại sau `retryDelay` 60 giây và sidecar trả lại file đã ghép nếu lượt trước xong muộn. Lượt cuối → `failed` + xoá file. Chỉ mã sidecar `CLIP_UNAVAILABLE` (kind adapter mới) → `CLIP_MISSING`; sidecar từ chối dữ liệu khác (host không cho phép, 422) → `CONCAT_FAILED` không thử lại. Cron `studio.sweep` chốt job ghép kẹt như mọi job (`VIDEO_FAILED`).
+- Thời gian: sidecar tự chốt CẢ lượt ghép (tải clip + ffprobe + ffmpeg) ở 720 giây (`CONCAT_TOTAL_SECONDS`, ngoài hạn ffmpeg 600 giây của spec) → 502 `CONCAT_FAILED`; tiến trình ffmpeg bị huỷ từ ngoài cũng bị giết. Server: HTTP 780 giây, hạn handler 870 giây, hạn job 900 giây — lượt thử lại không gặp lượt cũ còn giữ `concat_lock`.
+- Sidecar: clip không còn (403 / 404 / 410), redirect, quá 200 MB → 400 `CLIP_UNAVAILABLE`; lỗi mạng / 5xx khi tải → 502 `CONCAT_FAILED`. Tải bằng `httpx` (thêm vào phụ thuộc chính của `pyproject.toml`, đã có sẵn trong `requirements.lock`). Một lượt ghép một lúc (`concat_lock`, bận → 503). ffmpeg chuẩn hoá từng clip (scale + pad, `setsar=1`, 30 fps, yuv420p, `aresample`; clip không tiếng → `anullsrc` cắt đúng độ dài) rồi `concat` filter; ghi file tạm rồi đổi tên `video-1.mp4`; gọi lại cùng `jobRef` → dùng lại file cũ. `VIDEO_STUDIO_FETCH_HOSTS` sai định dạng → sidecar không khởi động (`SettingsError`). ffmpeg / ffprobe chỉ mở file cục bộ (`-protocol_whitelist file` trước mỗi `-i`). Logger `httpx` / `httpcore` hạ về WARNING (`quiet_http_logs`, gọi ở `main.py`) — ở INFO chúng log URL đầy đủ của từng clip.
+- Web bước 5: công tắc "Từng cảnh rồi ghép" / "Tạo nhanh 1 lần" tự làm (radio dạng nút; `Segmented` chưa có trạng thái khoá), "Tạo nhanh" khoá kèm câu lý do khi > 30 giây. Danh sách "Video của dự án" ở chế độ Tạo nhanh chỉ còn video `full`; video ghép hiện ở cuối thẻ từng cảnh và ở Thư viện (chip "Video ghép"). Gợi ý thời lượng ở Brief thêm " · video dài hơn 30 giây tạo theo từng cảnh rồi ghép".
+- `writeProjectPrompt` (Ghép lại bằng AI) xoá mọi prompt cảnh sửa tay — đúng spec — nên clip đã có thành "theo prompt cũ" nếu prompt khác.
+- Deploy: `Dockerfile.video-studio` cài `ffmpeg` ở tầng chạy (trước `USER`), compose + `env.production.example` có `VIDEO_STUDIO_FETCH_HOSTS` (trống = `res.cloudinary.com`), runbook 11.3 thêm một đoạn, README sidecar thêm `POST /concat`. Server không cần biết danh sách host.
+- Test cũ đổi: `studio.test.ts` (job kẹt quá hạn nay là 5 giờ vì hạn `queued` 4 giờ), `notifications.test.ts` (thêm handler `studio.concat`), `web/src/lib/studio.test.ts` (ô giây kẹp 60).
+
+**Chưa làm (để bên gọi):** ô `sprint-status.yaml`; thử trên trình duyệt / VPS (không chạy app dev theo yêu cầu). Clip cảnh bị đẩy khỏi 3 lượt hoặc của dự án đã xoá vẫn nằm trên Cloudinary (ghi ở `deferred-work.md`).
 
 ## Design Notes
 
@@ -306,3 +340,23 @@ context:
 - Dự án 30 giây → bước 5 → Ghép prompt → Tạo clip cho mọi cảnh. Xem từng clip: dấu, khẩu hình (T1), độ dài thật (T3), giọng giữa các cảnh (T4), số lượt Muse dùng (T5).
 - Tạo lại một cảnh → chọn bản → Ghép video → xem video ghép.
 - Dự án 60 giây: kịch bản 8–12 cảnh, tạo và ghép đủ.
+
+## Spec Change Log
+
+### Lượt 1 (review gọn + xem trên bản dev)
+
+| Phát hiện | Mức | Xử lý |
+|-----------|-----|-------|
+| Worker tự chọn bản đầu (`autoPickClip`) tăng `revision` dự án mỗi khi một clip xong → thao tác AI dài của người dùng (ghép prompt, viết kịch bản, tạo khung) gặp 409, mất kết quả AI đã trả tiền | trung bình | **Sửa** — worker không ghi dự án nữa; bản chọn tự động tính lúc đọc (video 0 của lượt `done` cũ nhất còn giữ), chỉ lượt chọn của người dùng được lưu. Lệch chữ với spec ("tự chọn video 0 của job đó") nhưng đúng ý: cảnh chưa chọn vẫn tự có bản |
+| Lỗi DB sau khi job đã `done` rơi vào nhánh xoá video Cloudinary | trung bình | **Sửa** — cờ `committed` trong cả `studio.generate` và `studio.concat` |
+| Sidecar log URL clip (httpx log mức INFO) | trung bình | **Sửa** — `quiet_http_logs()` hạ `httpx` / `httpcore` xuống WARNING, có test |
+| Retry ghép sau khi server hết giờ gặp khoá ghép cũ; xoá file sidecar trước khi retry | thấp | **Sửa** — `retryDelay 60`, giữ file khi retry, sidecar tự giới hạn cả lượt ghép 720 giây (< 780 giây của server), giết ffmpeg khi bị huỷ |
+| Mọi 400 của sidecar thành `CLIP_MISSING` | thấp | **Sửa** — chỉ `CLIP_UNAVAILABLE` → `CLIP_MISSING`; lỗi khác → `CONCAT_FAILED`, không retry |
+| Câu 400 "Ghép prompt trước" khi lý do thật là kịch bản / nhân vật chưa duyệt | thấp | **Sửa** — `sceneClipsBlocker` dùng chung server + web, nút hiện đúng lý do |
+| ffmpeg tự dò giao thức đầu vào | thấp | **Sửa** — `-protocol_whitelist file` cho ffmpeg và ffprobe |
+| Clip cảnh dài > 8 giây ghi `durationSec` 8 trong khi prompt ghi độ dài thật | thấp | Giữ (chỉ là nhãn; ghi chú cho lúc thử T3) |
+
+Xem trên bản dev (1024px, không có OpenAI / Muse): bước 5 hiện hai cách "Từng cảnh rồi ghép" / "Tạo nhanh 1 lần", thẻ cảnh (lời, "Không gửi kèm ảnh", ô Đạt), nút tạo clip / ghép mờ khi chưa ghép prompt; bước 1 có 45 / 60 giây kèm câu "video dài hơn 30 giây tạo theo từng cảnh rồi ghép". Phần tạo clip thật, ghép bằng ffmpeg trên sidecar thật chưa thử được (đã có test sidecar chạy ffmpeg thật).
+
+
+Kiểm sau sửa: `npm run check` thoát 0 (depcruise sạch 272 module; server 89 tệp / 1828 test; web 27 tệp / 397 test; lint chỉ còn cảnh báo cũ); pytest sidecar 102 đạt.

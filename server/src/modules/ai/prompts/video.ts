@@ -14,24 +14,31 @@
 //   đúng từ khung này rồi kể tiếp.
 // - `buildMuseVideoPrompt`: prompt gửi Muse lúc tạo — prompt (ghép hoặc chủ shop tự gõ / sửa) + dòng định dạng (khung
 //   hình, thời lượng — Muse không có tham số riêng) + giữ đúng sản phẩm khi có ảnh tham khảo + không chữ / watermark.
+// - Story 10.6: `assembleScenePrompt` — prompt của MỘT cảnh (clip riêng) ghép thuần từ phần model đã trả (`prompt_parts`
+//   lưu ở dự án), không tốn thêm lượt model chữ: `look`, dòng ảnh của cảnh (`pickSceneImages`; khung storyboard → "first
+//   frame of this shot"), mô tả các vai CÓ trong cảnh, câu cảnh, lời tiếng Việt nguyên văn + đúng một người nói, "about N
+//   seconds". Job `scene`: `buildMuseVideoPrompt` không thêm thời lượng cả video.
 // Thuần, không I/O; không log prompt.
 import {
   VIDEO_AI_PROMPT_MAX,
   VIDEO_FORMAT_LABEL,
   VIDEO_PROMPT_MAX,
+  VIDEO_SCENES_MAX,
   type MuseImageRole,
   type VideoAspect,
   type VideoBrief,
   type VideoCastMember,
-  type VideoDuration,
   type VideoFormat,
   type VideoSceneDraft,
 } from '@ottm/shared'
 import { z } from 'zod'
 import { cutAtWord } from './image.ts'
 
-/** Token đầu ra: ~300 + 3 × 300 + 8 × 350 ký tự tiếng Anh ≈ 1.200 token + dư cho model suy luận. */
-export const VIDEO_PROMPT_MAX_OUTPUT_TOKENS = 3_000
+/**
+ * Token đầu ra: ~300 + 3 × 300 + `VIDEO_SCENES_MAX` × 350 ký tự tiếng Anh + dư cho model suy luận — 250 token mỗi cảnh
+ * trên nền 1.000 (8 cảnh = 3.000 như trước; Story 10.6: 12 cảnh = 4.000).
+ */
+export const VIDEO_PROMPT_MAX_OUTPUT_TOKENS = 1_000 + VIDEO_SCENES_MAX * 250
 /** Độ dài tối đa từng phần model trả (cắt ở ranh giới từ). */
 export const VIDEO_SCENES_FIELD_MAX = { look: 300, character: 300, scene: 350 } as const
 
@@ -43,6 +50,8 @@ export const VIDEO_VIETNAMESE_SPEECH = 'All speech is in natural, conversational
 export const VIDEO_NO_MUSIC = 'No music.'
 /** Story 10.5: đuôi dòng ảnh khung mở đầu ("Image 1 is the opening frame — …"). */
 export const VIDEO_OPENING_FRAME_LINE = 'the opening frame — start the video from exactly this shot (same framing, people and product), then continue the story.'
+/** Story 10.6: đuôi dòng ảnh khung đầu của clip một cảnh ("Image 1 is the first frame of this shot — …"). */
+export const VIDEO_SCENE_FRAME_LINE = 'the first frame of this shot — start exactly from it.'
 
 const ASPECT_GUIDE: Record<VideoAspect, string> = {
   '9:16': 'vertical 9:16 frame for Reels / TikTok — keep the subject centered with headroom, safe for a phone screen',
@@ -327,11 +336,16 @@ export function assembleMusePrompt(input: AssembleMusePromptInput, max: number =
 export interface MuseVideoPromptInput {
   prompt: string
   aspect: VideoAspect
-  durationSec: VideoDuration
+  /** Thời lượng cả video (job `full`); job `scene` không dùng (prompt cảnh đã có "about N seconds"). */
+  durationSec: number
   hasReference: boolean
+  /** Story 10.6: job `scene` → dòng định dạng chỉ nói khung hình, không thêm thời lượng cả video. */
+  scene?: boolean | undefined
 }
 
 const NO_TEXT_PATTERN = /no subtitles,?\s*no text overlay,?\s*(?:and\s+)?no watermark\.?/iu
+
+const ASPECT_WORD: Record<VideoAspect, string> = { '9:16': 'vertical 9:16', '1:1': 'square 1:1', '16:9': 'horizontal 16:9' }
 
 /**
  * Prompt gửi Muse: prompt của chủ shop (giữ nguyên) + dòng định dạng + giữ sản phẩm (khi có ảnh tham khảo, nếu prompt chưa
@@ -341,9 +355,82 @@ export function buildMuseVideoPrompt(input: MuseVideoPromptInput): string {
   const prompt = input.prompt.trim().slice(0, VIDEO_PROMPT_MAX)
   const parts = [
     prompt,
-    `Format: ${input.aspect === '9:16' ? 'vertical 9:16' : input.aspect === '1:1' ? 'square 1:1' : 'horizontal 16:9'} video, about ${input.durationSec} seconds long.`,
+    input.scene ? `Format: ${ASPECT_WORD[input.aspect]} video.` : `Format: ${ASPECT_WORD[input.aspect]} video, about ${input.durationSec} seconds long.`,
     input.hasReference && !/preserve the exact product/iu.test(prompt) ? VIDEO_PRESERVE_PRODUCT : '',
     NO_TEXT_PATTERN.test(prompt) ? '' : VIDEO_NO_TEXT,
   ]
   return parts.filter(Boolean).join('\n\n')
+}
+
+/* ---------- Prompt một cảnh (Story 10.6) ---------- */
+
+export interface AssembleScenePromptContext {
+  brief: Pick<VideoBrief, 'productName' | 'voice' | 'music'>
+  /** Kịch bản (cùng thứ tự với `parts.scenes`). */
+  script: { scenes: readonly SceneForPrompt[] }
+  /** Dàn vai (cùng thứ tự với `parts.characters`). */
+  cast: readonly Pick<VideoCastMember, 'key' | 'name'>[]
+  /** Ảnh gửi Muse của cảnh, theo thứ tự (`pickSceneImages`). */
+  images: readonly { role: MuseImageRole }[]
+}
+
+/** "6", "6.5" — độ dài cảnh trong câu "about N seconds". */
+const fmtSeconds = (n: number) => String(Math.round(Math.max(0, n) * 10) / 10)
+
+/**
+ * Prompt Muse cho clip của cảnh `index` (khuôn cố định, tiếng Anh): `look` → dòng ảnh của cảnh (khung → "first frame of
+ * this shot") → mô tả các vai CÓ trong cảnh (người nói + `onScreen`) → câu cảnh → lời tiếng Việt NGUYÊN VĂN kèm tên người
+ * nói + "Only «tên» speaks." (giọng đọc → "Vietnamese voiceover", không lời → `VIDEO_NO_SPEECH`) → "One continuous shot,
+ * about N seconds." → dòng giọng / nhạc / không chữ. Dài quá `max`: bớt `look`, rồi mô tả vai, rồi câu cảnh (≥ 60 ký tự);
+ * không bao giờ cắt lời. Cảnh không có trong `parts` → câu cảnh rỗng (bên gọi kiểm số cảnh trước).
+ */
+export function assembleScenePrompt(parts: VideoScenesOutput, index: number, ctx: AssembleScenePromptContext, max: number = VIDEO_AI_PROMPT_MAX): string {
+  const { brief, cast } = ctx
+  const scene = ctx.script.scenes[index]
+  if (!scene) return ''
+  const product = quoted(brief.productName)
+  const imageLines = ctx.images.map((im, i) => (im.role.kind === 'frame' ? `Image ${i + 1} is ${VIDEO_SCENE_FRAME_LINE}` : imageLine(i + 1, im.role, product)))
+  const present = cast.filter((c) => c.key === scene.speaker || scene.onScreen.includes(c.key))
+  const text = oneLine(scene.line)
+  const speaks = brief.voice !== 'none' && text !== ''
+  const speaker = speaks && brief.voice === 'dialogue' ? cast.find((c) => c.key === scene.speaker) : undefined
+  const speech = !speaks
+    ? VIDEO_NO_SPEECH
+    : speaker
+      ? `${quoted(speaker.name)} says in Vietnamese: "${text}" Only ${quoted(speaker.name)} speaks.`
+      : `Vietnamese voiceover: "${text}" Nobody on screen speaks.`
+  const tail = [speaks ? VIDEO_VIETNAMESE_SPEECH : '', brief.music ? '' : VIDEO_NO_MUSIC, VIDEO_NO_TEXT]
+
+  let look = parts.look
+  const characters = present.map((c) => parts.characters[cast.indexOf(c)] ?? '')
+  let desc = parts.scenes[index] ?? ''
+  const build = () =>
+    [
+      sentence(look),
+      ...imageLines,
+      ...present.map((c, i) => (characters[i] ? `${quoted(c.name)}: ${sentence(characters[i]!)}` : '')),
+      sentence(desc),
+      speech,
+      `One continuous shot, about ${fmtSeconds(scene.endSec - scene.startSec)} seconds.`,
+      ...tail,
+    ]
+      .filter(Boolean)
+      .join('\n')
+  const shrink = (t: string, overflow: number, floor: number) => (t.length - overflow < floor ? '' : cutAtWord(t, t.length - overflow))
+
+  let out = build()
+  if (out.length > max) {
+    look = shrink(look, out.length - max, 40)
+    out = build()
+  }
+  for (let guard = 0; out.length > max && characters.some(Boolean) && guard < characters.length * 2; guard++) {
+    const i = characters.reduce((best, d, j) => (d.length > characters[best]!.length ? j : best), 0)
+    characters[i] = shrink(characters[i]!, out.length - max, 40)
+    out = build()
+  }
+  if (out.length > max && desc.length > 60) {
+    desc = cutAtWord(desc, Math.max(60, desc.length - (out.length - max)))
+    out = build()
+  }
+  return out
 }

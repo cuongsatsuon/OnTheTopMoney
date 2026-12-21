@@ -5,6 +5,8 @@
 // Story 10.4: lệnh vẽ chân dung / góc nhân vật (`character.ts`), chọn ảnh gửi Muse (`pickMuseImages`), dòng ảnh theo vai.
 // Story 10.5: ảnh tham khảo khung storyboard (`pickFrameRefs`), prompt tạo / sửa khung (`storyboard.ts`), khung mở đầu
 // trong `pickMuseImages` + dòng "Image 1 is the opening frame".
+// Story 10.6: ảnh clip cảnh (`pickSceneImages`), prompt một cảnh (`assembleScenePrompt`), dòng định dạng của job `scene`,
+// đọc clip lưu (`scene-clips.ts`), adapter `concat`, 12 cảnh, token đầu ra theo `VIDEO_SCENES_MAX`.
 import {
   VIDEO_AI_PROMPT_MAX,
   VIDEO_PROMPT_MAX,
@@ -17,7 +19,19 @@ import {
   normalizeScript,
   pickFrameRefs,
   pickMuseImages,
+  pickSceneImages,
   readIntegerVi,
+  VIDEO_SCENE_TAKES,
+  VIDEO_SCENES_MAX,
+  VIDEO_DURATIONS,
+  VIDEO_SCENE_COUNT_HINT,
+  CreateVideoJobPromptRequest,
+  CLIPS_NEED_CHARACTERS,
+  CLIPS_NEED_PROMPT,
+  CLIPS_NEED_SCRIPT,
+  CLIPS_PROMPT_STALE,
+  CLIPS_SCRIPT_STALE,
+  sceneClipsBlocker,
   scriptIssues,
   scriptSyllables,
   speechBudget,
@@ -40,6 +54,10 @@ import {
   FRAME_IMAGE_SIZE,
   FRAME_NO_TEXT,
   VIDEO_OPENING_FRAME_LINE,
+  VIDEO_PROMPT_MAX_OUTPUT_TOKENS,
+  VIDEO_SCENE_FRAME_LINE,
+  VIDEO_SCRIPT_MAX_OUTPUT_TOKENS,
+  assembleScenePrompt,
   VIDEO_NO_MUSIC,
   VIDEO_NO_SPEECH,
   VIDEO_NO_TEXT,
@@ -59,6 +77,8 @@ import {
   parseVideoScriptOutput,
   parseVideoStoryOutput,
 } from '../src/modules/ai/index.ts'
+import type { StoredClip } from '../src/modules/studio/index.ts'
+import { clipFingerprint, clipsOf, fitClips, promptPartsOf, sceneJobSeconds, withNewTake } from '../src/modules/studio/scene-clips.ts'
 
 const BRAND = {
   name: 'Mỹ phẩm Lan Chi',
@@ -806,5 +826,175 @@ describe('adapters/video-studio', () => {
     expect(classifyStudioError(422, 'VALIDATION_FAILED')).toBe('INVALID_REQUEST')
     expect(classifyStudioError(404, 'NOT_FOUND')).toBe('NOT_FOUND')
     expect(classifyStudioError(502, undefined)).toBe('UNREACHABLE')
+  })
+})
+
+describe('Story 10.6: video từng cảnh — hằng số, ảnh clip cảnh, prompt một cảnh', () => {
+  const P1 = '0190a0a0-0000-7000-8000-0000000000f1'
+  const P3 = '0190a0a0-0000-7000-8000-0000000000f3'
+  const L1 = '0190a0a0-0000-7000-8000-0000000000e1'
+  const L2 = '0190a0a0-0000-7000-8000-0000000000e2'
+  const F1 = '0190a0a0-0000-7000-8000-0000000000c1'
+  const input = (over: Partial<FrameRefInput> & { index?: number; frame?: string | null } = {}) => ({
+    brief: { references: [{ assetId: A, role: 'product' as const }] },
+    productSet: { images: { front: P1, label: P3 } },
+    cast: TWO.cast,
+    portraits: { c1: L1, c2: L2 },
+    isReady: () => true,
+    index: 2,
+    ...over,
+  })
+
+  it('60 giây / 12 cảnh; gợi ý 45 → 6–8, 60 → 8–10; token đầu ra nâng theo số cảnh; Tự viết prompt chỉ tới 30 giây', () => {
+    expect(VIDEO_DURATIONS).toEqual([5, 10, 15, 20, 30, 45, 60])
+    expect(VIDEO_SCENES_MAX).toBe(12)
+    expect([VIDEO_SCENE_COUNT_HINT[45], VIDEO_SCENE_COUNT_HINT[60]]).toEqual([
+      [6, 8],
+      [8, 10],
+    ])
+    expect(maxScenesFor(60)).toBeLessThanOrEqual(VIDEO_SCENES_MAX)
+    expect(VIDEO_PROMPT_MAX_OUTPUT_TOKENS).toBe(4_000)
+    expect(VIDEO_SCRIPT_MAX_OUTPUT_TOKENS).toBe(5_000)
+    const base = { prompt: 'A serum bottle on marble', aspect: '9:16', referenceAssetIds: [] }
+    expect(CreateVideoJobPromptRequest.safeParse({ ...base, durationSec: 30 }).success).toBe(true)
+    const long = CreateVideoJobPromptRequest.safeParse({ ...base, durationSec: 45 })
+    expect(long.success ? null : long.error.issues[0]!.message).toBe('Video dài hơn 30 giây chỉ tạo được theo từng cảnh')
+  })
+
+  it('pickSceneImages: khung của cảnh → SP mặt trước → người nói → vai khác c1→c3 → cận nhãn; tối đa 4; thiếu ảnh lấy ảnh kế', () => {
+    expect(pickSceneImages({ speaker: 'c2', onScreen: ['c1', 'c2'] }, input({ frame: F1 })).map((m) => [m.assetId, m.label, m.role.kind])).toEqual([
+      [F1, 'Khung đầu cảnh 3', 'frame'],
+      [P1, 'Sản phẩm — mặt trước', 'product'],
+      [L2, 'Minh — chân dung', 'character'],
+      [L1, 'Lan — chân dung', 'character'],
+    ])
+    // Không khung (storyboard chưa duyệt) → cận nhãn vào chỗ trống; vai không trong cảnh bị bỏ.
+    expect(pickSceneImages({ speaker: 'c1', onScreen: ['c1'] }, input()).map((m) => m.assetId)).toEqual([P1, L1, P3])
+    // Khung chưa sẵn sàng / chân dung không còn → bỏ, lấy ảnh kế; không bộ sản phẩm → ảnh `product` đầu tiên của brief.
+    const notReady = new Set([F1, L1])
+    expect(pickSceneImages({ speaker: 'c1', onScreen: ['c1'] }, input({ frame: F1, isReady: (id) => !notReady.has(id), productSet: null })).map((m) => [m.assetId, m.label])).toEqual([
+      [A, 'Sản phẩm'],
+    ])
+    expect(pickSceneImages({ speaker: '', onScreen: [] }, input({ frame: P1 })).map((m) => m.assetId)).toEqual([P1, P3])
+  })
+
+  const PARTS = {
+    look: 'Authentic handheld smartphone footage, natural window light.',
+    characters: ['A Vietnamese woman in her mid-20s, white sweater', 'A man in his late 20s, blue shirt'],
+    scenes: ['Close-up of Lan touching her dry cheek', 'Lan holds up the product', 'A hand applying serum', 'Lan smiles at the camera'],
+  }
+  const ctx = (images: { role: { kind: 'frame' } | { kind: 'product'; angle: 'front' } | { kind: 'character'; key: 'c1' | 'c2'; name: string } }[], brief = BRIEF) => ({
+    brief,
+    script: SCRIPT,
+    cast: TWO.cast,
+    images,
+  })
+
+  it('assembleScenePrompt: look → ảnh (khung = first frame) → vai trong cảnh → câu cảnh → lời nguyên văn + chỉ một người nói → about N seconds → giọng / không chữ', () => {
+    const out = assembleScenePrompt(PARTS, 1, ctx([{ role: { kind: 'frame' } }, { role: { kind: 'product', angle: 'front' } }, { role: { kind: 'character', key: 'c1', name: 'Lan' } }]))
+    const lines = out.split('\n')
+    expect(lines[0]).toBe(PARTS.look)
+    expect(lines[1]).toBe(`Image 1 is ${VIDEO_SCENE_FRAME_LINE}`)
+    expect(VIDEO_SCENE_FRAME_LINE).toBe('the first frame of this shot — start exactly from it.')
+    expect(lines[2]).toMatch(/^Image 2 is the product «Serum B5» \(front\)/)
+    expect(lines[3]).toMatch(/^Image 3 is «Lan»/)
+    expect(lines[4]).toBe('«Lan»: A Vietnamese woman in her mid-20s, white sweater.')
+    expect(out).not.toContain('«Minh»')
+    expect(lines[5]).toBe('Lan holds up the product.')
+    expect(lines[6]).toBe('«Lan» says in Vietnamese: "Mình dùng thử Serum B5 nè." Only «Lan» speaks.')
+    expect(lines[7]).toBe('One continuous shot, about 8 seconds.')
+    expect(out).toContain(VIDEO_VIETNAMESE_SPEECH)
+    expect(out.endsWith(VIDEO_NO_TEXT)).toBe(true)
+    // Cảnh không lời → VIDEO_NO_SPEECH, không có vai; giọng đọc → voiceover; không nhạc → VIDEO_NO_MUSIC.
+    const silent = assembleScenePrompt(PARTS, 2, ctx([]))
+    expect(silent).toContain(VIDEO_NO_SPEECH)
+    expect(silent).not.toContain('«Lan»:')
+    expect(silent).not.toContain(VIDEO_VIETNAMESE_SPEECH)
+    const vo = assembleScenePrompt(PARTS, 3, ctx([], { ...BRIEF, voice: 'voiceover', music: false }))
+    expect(vo).toContain('Vietnamese voiceover: "Giảm hai mươi phần trăm tuần này, nhắn shop nha!" Nobody on screen speaks.')
+    expect(vo).toContain(VIDEO_NO_MUSIC)
+    expect(assembleScenePrompt(PARTS, 9, ctx([]))).toBe('')
+  })
+
+  it('assembleScenePrompt quá dài: bớt look / mô tả vai / câu cảnh, không bao giờ cắt lời', () => {
+    const long = 'word '.repeat(600).trim()
+    const parts = { look: long, characters: [long, long], scenes: PARTS.scenes.map(() => long) }
+    const out = assembleScenePrompt(parts, 1, ctx([]), 1_200)
+    expect(out.length).toBeLessThanOrEqual(1_200)
+    expect(out).toContain('"Mình dùng thử Serum B5 nè." Only «Lan» speaks.')
+    expect(out).toContain('One continuous shot, about 8 seconds.')
+  })
+
+  it('buildMuseVideoPrompt của job scene: chỉ khung hình, không thời lượng cả video', () => {
+    expect(buildMuseVideoPrompt({ prompt: 'Shot', aspect: '9:16', durationSec: 8, hasReference: false, scene: true }).split('\n\n')).toEqual([
+      'Shot',
+      'Format: vertical 9:16 video.',
+      VIDEO_NO_TEXT,
+    ])
+  })
+
+  it('scene-clips: đọc clip lưu qua kiểm (sai shape → rỗng, pick ngoài lượt → null), lượt mới lên đầu ≤ 3, giây cảnh, prompt_parts', () => {
+    const J = (n: number) => `0190a0a0-0000-7000-8000-0000000001${String(n).padStart(2, '0')}`
+    expect(clipsOf(null)).toEqual([])
+    expect(clipsOf({ scenes: 'x' })).toEqual([])
+    expect(clipsOf({ scenes: [null, { prompt: '  ', jobIds: [J(1), 'x', J(1)], pick: { jobId: J(2), video: 0 }, checked: true }] })).toEqual([
+      { prompt: null, jobIds: [], pick: null, checked: false },
+      { prompt: null, jobIds: [J(1)], pick: null, checked: false },
+    ])
+    expect(clipsOf({ scenes: [{ prompt: 'p', jobIds: [J(1)], pick: { jobId: J(1), video: 1 }, checked: true }] })[0]).toEqual({
+      prompt: 'p',
+      jobIds: [J(1)],
+      pick: { jobId: J(1), video: 1 },
+      checked: true,
+    })
+    expect(fitClips([], 2)).toHaveLength(2)
+    let clip: StoredClip = { prompt: null, jobIds: [], pick: null, checked: false }
+    clip = withNewTake(clip, J(1))
+    clip = { ...clip, pick: { jobId: J(1), video: 0 }, checked: true }
+    for (let i = 2; i <= VIDEO_SCENE_TAKES; i++) clip = withNewTake(clip, J(i))
+    expect(clip).toMatchObject({ jobIds: [J(3), J(2), J(1)], pick: { jobId: J(1), video: 0 }, checked: true })
+    clip = withNewTake(clip, J(4))
+    expect(clip).toEqual({ prompt: null, jobIds: [J(4), J(3), J(2)], pick: null, checked: false })
+    expect([sceneJobSeconds({ startSec: 0, endSec: 6.2 }), sceneJobSeconds({ startSec: 0, endSec: 12 }), sceneJobSeconds({ startSec: 3, endSec: 3.1 })]).toEqual([7, 8, 1])
+    expect(clipFingerprint('p', [A])).toBe(stepFingerprint({ prompt: 'p', images: [A] }))
+    expect(promptPartsOf(PARTS, 4, 2)).toEqual(PARTS)
+    expect(promptPartsOf(PARTS, 5, 2)).toBeNull()
+    expect(promptPartsOf({ look: 1 }, 4, 2)).toBeNull()
+  })
+
+  it('adapter concat: gửi URL + cỡ, nhận file + độ dài; gọi lại → file cũ; lỗi đã phân loại; chưa cấu hình', async () => {
+    const fake = createFakeVideoStudio()
+    const studio = createVideoStudioClient({ VIDEO_STUDIO_URL: FAKE_STUDIO_URL, VIDEO_STUDIO_TOKEN: FAKE_STUDIO_TOKEN }, { fetch: fake.fetch })
+    const clips = [{ url: 'https://res.cloudinary.com/demo/video/upload/a.mp4' }, { url: 'https://res.cloudinary.com/demo/video/upload/b.mp4' }]
+    const res = await studio.concat({ jobRef: 'm-1', clips, width: 720, height: 1280 })
+    expect(res).toMatchObject({ ok: true, durationSec: 29.5, files: [{ name: 'video-1.mp4' }] })
+    expect(fake.requests.at(-1)).toEqual({ method: 'POST', path: '/concat', body: { jobRef: 'm-1', clips, width: 720, height: 1280 } })
+    expect(await studio.concat({ jobRef: 'm-1', clips, width: 720, height: 1280 })).toMatchObject({ ok: true })
+    fake.nextConcat = 'failed'
+    expect(await studio.concat({ jobRef: 'm-2', clips, width: 720, height: 1280 })).toMatchObject({ ok: false, kind: 'CONCAT_FAILED', status: 502 })
+    fake.nextConcat = 'bad_url'
+    expect(await studio.concat({ jobRef: 'm-2', clips, width: 720, height: 1280 })).toMatchObject({ ok: false, kind: 'INVALID_REQUEST', status: 400 })
+    expect(await studio.concat({ jobRef: '../x', clips, width: 720, height: 1280 })).toEqual({ ok: false, kind: 'INVALID_REQUEST' })
+    expect(classifyStudioError(502, 'CONCAT_FAILED')).toBe('CONCAT_FAILED')
+    expect(classifyStudioError(400, 'CLIP_UNAVAILABLE')).toBe('CLIP_UNAVAILABLE')
+    fake.nextConcat = 'clip_gone'
+    expect(await studio.concat({ jobRef: 'm-3', clips, width: 720, height: 1280 })).toMatchObject({ ok: false, kind: 'CLIP_UNAVAILABLE', status: 400 })
+    const bare = createVideoStudioClient({})
+    expect(await bare.concat({ jobRef: 'm', clips, width: 720, height: 1280 })).toEqual({ ok: false, kind: 'NOT_CONFIGURED' })
+  })
+
+  it('sceneClipsBlocker: lý do theo thứ tự bước — kịch bản → nhân vật → prompt → prompt cũ', () => {
+    const ok = { approved: { script: true, characters: true }, stale: { script: false, characters: false, prompt: false } }
+    const w = (over: { approved?: Partial<typeof ok.approved>; stale?: Partial<typeof ok.stale> }) => ({
+      approved: { ...ok.approved, ...over.approved },
+      stale: { ...ok.stale, ...over.stale },
+    })
+    expect(sceneClipsBlocker(ok, true)).toBeNull()
+    expect(sceneClipsBlocker(w({ approved: { script: false, characters: false } }), false)).toBe(CLIPS_NEED_SCRIPT)
+    expect(sceneClipsBlocker(w({ stale: { script: true, prompt: true } }), true)).toBe(CLIPS_SCRIPT_STALE)
+    expect(sceneClipsBlocker(w({ approved: { characters: false } }), false)).toBe(CLIPS_NEED_CHARACTERS)
+    expect(sceneClipsBlocker(w({ stale: { characters: true } }), true)).toBe(CLIPS_NEED_CHARACTERS)
+    expect(sceneClipsBlocker(ok, false)).toBe(CLIPS_NEED_PROMPT)
+    expect(sceneClipsBlocker(w({ stale: { prompt: true } }), true)).toBe(CLIPS_PROMPT_STALE)
   })
 })

@@ -116,6 +116,8 @@ export interface StoredVideo {
   bytes: number
   /** Định dạng Cloudinary lưu: `mp4`, `webm`, `mov`. */
   format: string
+  /** Story 10.6: độ dài (giây) Cloudinary báo khi upload; không có / không hợp lệ → bỏ. */
+  durationSec?: number
 }
 
 export type PutVideoResult = ({ ok: true } & StoredVideo) | MediaFailure
@@ -456,7 +458,8 @@ export function createMediaStores(config: MediaConfig, options: MediaStoresOptio
       const bytes = nonNegInt(j.bytes)
       const format = typeof j.format === 'string' && j.format ? j.format : undefined
       if (!url || bytes === undefined || !format) return { ok: false, kind: 'TRANSIENT', status: 200 }
-      return { ok: true, publicId: typeof j.public_id === 'string' ? j.public_id : publicId, url, bytes, format }
+      const duration = typeof j.duration === 'number' && Number.isFinite(j.duration) && j.duration > 0 ? Math.round(j.duration * 100) / 100 : undefined
+      return { ok: true, publicId: typeof j.public_id === 'string' ? j.public_id : publicId, url, bytes, format, ...(duration ? { durationSec: duration } : {}) }
     },
     deleteVideo(publicId) {
       return destroy('video', publicId, 'upload', true)

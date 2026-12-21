@@ -16,7 +16,12 @@
 //   nhân vật) và `characters_based_on` (dấu cốt truyện lúc gắn vai); `approvals` dùng thêm khoá `characters`.
 // - Story 10.5: `video_projects.storyboard` — khung đầu từng cảnh `{frames: [{assetId, candidates, basedOn}]}` (id ô
 //   `media_assets`, không FK; cron dọn giữ qua `studioKeptImageIds`); `approvals` dùng thêm khoá `storyboard`.
-import { VIDEO_ASPECTS, VIDEO_DURATIONS, VIDEO_JOB_STATUSES } from '@ottm/shared'
+// - Story 10.6: video từng cảnh + ghép. `video_projects.prompt_parts` = phần model trả lúc ghép prompt (`{look, characters,
+//   scenes}`, ghép prompt từng cảnh thuần từ đây); `video_projects.clips` = `{scenes: [{prompt, jobIds, pick, checked}]}`
+//   theo vị trí cảnh (đồng bộ số cảnh mỗi lần ghi kịch bản, như `storyboard`). `video_jobs.kind` (`full` | `scene` |
+//   `montage`), `scene_index` (job `scene`), `clips` (job `montage`: `{jobId, video}[]` theo thứ tự cảnh). Thời lượng: job
+//   `scene` 1–`VIDEO_SCENE_MAX_SEC`, job khác thuộc `VIDEO_DURATIONS`.
+import { VIDEO_ASPECTS, VIDEO_DURATIONS, VIDEO_JOB_KINDS, VIDEO_JOB_STATUSES, VIDEO_SCENE_MAX_SEC } from '@ottm/shared'
 import { sql } from 'drizzle-orm'
 import { boolean, check, index, integer, jsonb, pgTable, text, timestamp, uuid } from 'drizzle-orm/pg-core'
 
@@ -28,6 +33,24 @@ export interface StoredStudioVideo {
   url: string
   bytes: number
   format: string
+  /** Story 10.6: độ dài thật (giây) — Cloudinary báo khi upload / ffprobe của video ghép; video cũ không có. */
+  durationSec?: number
+}
+
+/** Story 10.6: một clip đã lưu của dự án (đọc lại luôn qua kiểm — `scene-clips.ts`). */
+export interface StoredClip {
+  /** Bản sửa tay prompt cảnh; null = dùng bản ghép từ `prompt_parts`. */
+  prompt: string | null
+  /** Job `scene` của cảnh, mới nhất trước (≤ `VIDEO_SCENE_TAKES`). */
+  jobIds: string[]
+  pick: { jobId: string; video: number } | null
+  checked: boolean
+}
+
+/** Story 10.6: clip nguồn của job `montage` (theo thứ tự cảnh). */
+export interface StoredMontageClip {
+  jobId: string
+  video: number
 }
 
 /** Dấu nội dung lúc duyệt từng bước (`stepFingerprint`); thiếu = chưa duyệt. */
@@ -74,6 +97,10 @@ export const videoProjects = pgTable(
     charactersBasedOn: text('characters_based_on'),
     /** Story 10.5: `{frames: StoredFrame[]}` theo vị trí cảnh — `unknown` vì đọc lại phải qua kiểm (dòng hỏng → rỗng). */
     storyboard: jsonb('storyboard').$type<unknown>().notNull().default(sql`'{"frames":[]}'::jsonb`),
+    /** Story 10.6: `{look, characters, scenes}` model trả lúc ghép prompt (đã kiểm); null = chưa ghép bằng AI. */
+    promptParts: jsonb('prompt_parts').$type<unknown>(),
+    /** Story 10.6: `{scenes: StoredClip[]}` theo vị trí cảnh — `unknown` vì đọc lại phải qua kiểm (dòng hỏng → rỗng). */
+    clips: jsonb('clips').$type<unknown>().notNull().default(sql`'{"scenes":[]}'::jsonb`),
     approvals: jsonb('approvals').$type<StoredApprovals>().notNull().default(sql`'{}'::jsonb`),
     /** Lịch sử cốt truyện / kịch bản (`VideoStoryVersion[]` / `VideoScriptVersion[]`, mới nhất trước, ≤ 10). */
     storyVersions: jsonb('story_versions').$type<unknown[]>().notNull().default(sql`'[]'::jsonb`),
@@ -98,8 +125,14 @@ export const videoJobs = pgTable(
     prompt: text('prompt').notNull(),
     /** `VideoAspect`. */
     aspect: text('aspect').notNull(),
-    /** `VideoDuration` (giây). */
+    /** `VideoDuration` (giây); Story 10.6: job `scene` = độ dài cảnh làm tròn lên (1–8). */
     durationSec: integer('duration_sec').notNull(),
+    /** Story 10.6: `VideoJobKind` — job trước 10.6 là `full`. */
+    kind: text('kind').notNull().default('full'),
+    /** Story 10.6: cảnh (0-based) của job `scene`. */
+    sceneIndex: integer('scene_index'),
+    /** Story 10.6: job `montage` — `StoredMontageClip[]` theo thứ tự cảnh. */
+    clips: jsonb('clips').$type<StoredMontageClip[]>(),
     referenceAssetIds: jsonb('reference_asset_ids').$type<string[]>().notNull().default(sql`'[]'::jsonb`),
     /** `VideoJobStatus`. */
     status: text('status').notNull().default('queued'),
@@ -124,7 +157,12 @@ export const videoJobs = pgTable(
     index('video_jobs_project_id_idx').on(t.projectId),
     check('video_jobs_status_check', sql`${t.status} in (${inList(VIDEO_JOB_STATUSES)})`),
     check('video_jobs_aspect_check', sql`${t.aspect} in (${inList(VIDEO_ASPECTS)})`),
-    check('video_jobs_duration_check', sql`${t.durationSec} in (${inList(VIDEO_DURATIONS)})`),
+    check('video_jobs_kind_check', sql`${t.kind} in (${inList(VIDEO_JOB_KINDS)})`),
+    check(
+      'video_jobs_duration_check',
+      sql`(${t.kind} = 'scene' and ${t.durationSec} between 1 and ${sql.raw(String(VIDEO_SCENE_MAX_SEC))}) or (${t.kind} <> 'scene' and ${t.durationSec} in (${inList(VIDEO_DURATIONS)}))`,
+    ),
+    check('video_jobs_scene_index_check', sql`(${t.kind} = 'scene') = (${t.sceneIndex} is not null)`),
     check('video_jobs_error_code_check', sql`(${t.status} = 'failed') = (${t.errorCode} is not null)`),
   ],
 )

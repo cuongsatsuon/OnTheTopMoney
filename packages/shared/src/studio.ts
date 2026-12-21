@@ -15,6 +15,10 @@
 // - Story 10.5: bước 4 STORYBOARD (tuỳ chọn) — mỗi cảnh một ảnh khung đầu do OpenAI Images (edits) vẽ từ mô tả cảnh, ảnh
 //   tham khảo = sản phẩm thật + chân dung các vai có mặt (`pickFrameRefs`); Tạo lại (giữ `VIDEO_FRAME_CANDIDATES` phương án),
 //   Sửa khung bằng một câu góp ý, chọn lại phương án, duyệt. Storyboard đã duyệt → khung cảnh 1 là ảnh số 1 gửi Muse.
+// - Story 10.6: bước 5 Video có hai cách — "Từng cảnh rồi ghép" (mặc định; duy nhất cho video > 30 giây): mỗi cảnh một clip
+//   Muse (prompt + ảnh riêng của cảnh — `pickSceneImages`), giữ `VIDEO_SCENE_TAKES` lượt gần nhất, chọn bản đạt, tick "Đạt",
+//   rồi ghép bằng ffmpeg ở sidecar (job `montage`); và "Tạo nhanh 1 lần" (≤ `VIDEO_ONE_SHOT_MAX_SEC`). Video tới 60 giây,
+//   tối đa `VIDEO_SCENES_MAX` cảnh.
 // - Video: job `studio.generate` (không retry — Muse có thể đã trừ lượt), thư viện liệt kê theo thời gian tạo.
 import { z } from 'zod'
 import { ImageErrorCode, POST_TARGETS_MAX } from './content.ts'
@@ -31,8 +35,8 @@ export const VIDEO_ASPECT_LABEL: Record<VideoAspect, string> = {
   '16:9': 'Ngang 16:9',
 }
 
-/** Thời lượng (giây) — cũng chỉ nói trong prompt. */
-export const VIDEO_DURATIONS = [5, 10, 15, 20, 30] as const
+/** Thời lượng (giây) — cũng chỉ nói trong prompt. Story 10.6: thêm 45 / 60 (chỉ tạo được theo từng cảnh rồi ghép). */
+export const VIDEO_DURATIONS = [5, 10, 15, 20, 30, 45, 60] as const
 export const VideoDuration = z.literal(VIDEO_DURATIONS)
 export type VideoDuration = z.infer<typeof VideoDuration>
 
@@ -52,6 +56,10 @@ export const VIDEO_JOB_ERROR_CODES = [
   'UPLOAD_FAILED',
   /** Muse không trả file nào tải được, ảnh tham khảo không còn, job kẹt quá hạn. */
   'VIDEO_FAILED',
+  /** Story 10.6: clip nguồn của video ghép không còn (job / video Cloudinary đã xoá). */
+  'CLIP_MISSING',
+  /** Story 10.6: sidecar ghép clip lỗi (ffmpeg lỗi / quá giờ). */
+  'CONCAT_FAILED',
 ] as const
 export const VideoJobErrorCode = z.enum(VIDEO_JOB_ERROR_CODES)
 export type VideoJobErrorCode = z.infer<typeof VideoJobErrorCode>
@@ -66,8 +74,19 @@ export const VIDEO_PROMPT_MIN = 10
 export const VIDEO_AI_PROMPT_MAX = 3500
 /** Ảnh tham khảo tối đa mỗi video (bằng trần ảnh của sidecar). */
 export const VIDEO_REFERENCE_MAX = 4
-/** Số video đang chờ / đang tạo cùng lúc tối đa (Muse tạo tuần tự; tránh xếp hàng dài tốn lượt). */
+/** Số video đang chờ / đang tạo cùng lúc tối đa (Muse tạo tuần tự; tránh xếp hàng dài tốn lượt). Story 10.6: chỉ đếm job
+ * `full` / `montage` — clip cảnh có trần riêng `VIDEO_SCENE_JOBS_ACTIVE_MAX`. */
 export const VIDEO_ACTIVE_JOBS_MAX = 3
+/** Story 10.6: clip cảnh đang chờ / đang tạo tối đa trên toàn hệ thống (đủ một video 12 cảnh). */
+export const VIDEO_SCENE_JOBS_ACTIVE_MAX = 12
+/** Story 10.6: giữ bấy nhiêu lượt tạo gần nhất mỗi cảnh. */
+export const VIDEO_SCENE_TAKES = 3
+/** Story 10.6: "Tạo nhanh 1 lần" chỉ cho video tới bấy nhiêu giây (giới hạn một clip Muse). */
+export const VIDEO_ONE_SHOT_MAX_SEC = 30
+/** Story 10.6: câu lỗi / câu nhắc khi video dài hơn `VIDEO_ONE_SHOT_MAX_SEC`. */
+export const VIDEO_ONE_SHOT_TOO_LONG = `Video dài hơn ${VIDEO_ONE_SHOT_MAX_SEC} giây chỉ tạo được theo từng cảnh`
+/** Story 10.6: dự án trả tối đa bấy nhiêu video ghép mới nhất. */
+export const VIDEO_MONTAGES_MAX = 5
 /** Thư viện trả tối đa bấy nhiêu video mới nhất. */
 export const VIDEO_JOBS_LIST_MAX = 50
 
@@ -253,7 +272,8 @@ export const VIDEO_SCENE_SHOT_MAX = 300
 export const VIDEO_SCENE_LINE_MAX = 200
 export const VIDEO_SCRIPT_TITLE_MAX = 80
 export const VIDEO_HOOK_OPTIONS_MAX = 3
-export const VIDEO_SCENES_MAX = 8
+/** Story 10.6: 12 (trước là 8) — đủ cho video 60 giây. Mọi trần theo số cảnh (token AI, khung, clip) đi theo hằng này. */
+export const VIDEO_SCENES_MAX = 12
 /** Mỗi cảnh tối thiểu bấy nhiêu giây (thời lượng ngắn nhất Muse tạo). */
 export const VIDEO_SCENE_MIN_SEC = 4
 /** Trần mềm: cảnh dài hơn → khẩu hình dễ lệch (cảnh báo, không chặn). */
@@ -271,6 +291,8 @@ export const VIDEO_SCENE_COUNT_HINT: Record<VideoDuration, readonly [number, num
   15: [2, 2],
   20: [3, 3],
   30: [4, 5],
+  45: [6, 8],
+  60: [8, 10],
 }
 
 /** Số có tối đa 1 chữ số thập phân (sai số dấu phẩy động bỏ qua). */
@@ -674,6 +696,56 @@ export type StudioImage = z.infer<typeof StudioImage>
 export const VideoMuseImage = z.object({ assetId: z.uuid(), url: z.url().nullable(), label: z.string() })
 export type VideoMuseImage = z.infer<typeof VideoMuseImage>
 
+/* ---------- Video (job) ---------- */
+
+/**
+ * Một video đã lưu trên Cloudinary (`url` công khai, phát / tải trực tiếp). Story 10.6: `durationSec` = độ dài thật (Cloudinary
+ * báo khi upload, video ghép lấy từ ffprobe); video cũ không có.
+ */
+export const StudioVideoDto = z.object({
+  url: z.url(),
+  bytes: z.number().int().nonnegative(),
+  format: z.string(),
+  durationSec: z.number().positive().optional(),
+})
+export type StudioVideoDto = z.infer<typeof StudioVideoDto>
+
+/** Story 10.6: `full` = cả video một lần (10.1–10.3) · `scene` = clip một cảnh · `montage` = video ghép từ các clip đã chọn. */
+export const VIDEO_JOB_KINDS = ['full', 'scene', 'montage'] as const
+export const VideoJobKind = z.enum(VIDEO_JOB_KINDS)
+export type VideoJobKind = z.infer<typeof VideoJobKind>
+
+export const VideoJobDto = z.object({
+  id: z.uuid(),
+  /** Story 10.6: job cũ là `full`. */
+  kind: VideoJobKind,
+  /** Story 10.6: cảnh (0-based) của job `scene`; job khác → null. */
+  sceneIndex: z.number().int().nonnegative().nullable(),
+  idea: z.string().nullable(),
+  prompt: z.string(),
+  aspect: VideoAspect,
+  /**
+   * Giây: job `full` = thời lượng brief; `scene` = độ dài cảnh làm tròn lên (1–8); `montage` = độ dài thật từ ffprobe khi có,
+   * không thì thời lượng brief.
+   */
+  durationSec: z.number().positive(),
+  referenceCount: z.number().int().nonnegative(),
+  /** Ảnh tham khảo theo thứ tự gửi Muse; `url` null = ảnh đã bị xoá (Tạo lại sẽ báo lỗi ảnh). */
+  references: z.array(VideoReferenceUrl),
+  status: VideoJobStatus,
+  errorCode: VideoJobErrorCode.nullable(),
+  videos: z.array(StudioVideoDto),
+  createdAt: IsoDateTime,
+  startedAt: IsoDateTime.nullable(),
+  finishedAt: IsoDateTime.nullable(),
+  /** Brief / kịch bản lưu kèm (Story 10.2); job tự viết prompt hoặc dữ liệu cũ hỏng → null. */
+  brief: VideoBrief.nullable(),
+  script: VideoScript.nullable(),
+  /** Dự án tạo ra video (Story 10.3); null = tự viết prompt / video cũ / dự án đã xoá. */
+  projectId: z.uuid().nullable(),
+})
+export type VideoJobDto = z.infer<typeof VideoJobDto>
+
 /* ---------- Storyboard (Story 10.5) ---------- */
 
 /** Giữ bấy nhiêu phương án khung gần nhất mỗi cảnh (cũ hơn rời danh sách; cron dọn sau 7 ngày). */
@@ -697,6 +769,30 @@ export const VideoFrameDto = z.object({
 })
 export type VideoFrameDto = z.infer<typeof VideoFrameDto>
 
+/* ---------- Video từng cảnh + ghép (Story 10.6) ---------- */
+
+/** Lượt đang chọn của một cảnh: job `scene` + vị trí video trong job. */
+export const VideoClipPick = z.object({ jobId: z.uuid(), video: z.number().int().nonnegative() })
+export type VideoClipPick = z.infer<typeof VideoClipPick>
+
+/**
+ * Clip của một cảnh (cùng thứ tự `script.scenes`). `prompt` = prompt SẼ gửi cho cảnh này (bản sửa tay nếu có; null = chưa
+ * ghép prompt ở bước Video); `images` = ảnh sẽ gửi (`pickSceneImages`); `takes` ≤ `VIDEO_SCENE_TAKES`, mới nhất trước;
+ * `stale` = bản đã chọn được tạo bằng prompt / ảnh khác bản hiện tại; `ready` = `pick` trỏ tới job `done` còn video đó.
+ */
+export const VideoSceneClipDto = z.object({
+  index: z.number().int().nonnegative(),
+  prompt: z.string().nullable(),
+  promptManual: z.boolean(),
+  images: z.array(VideoMuseImage),
+  takes: z.array(VideoJobDto),
+  pick: VideoClipPick.nullable(),
+  checked: z.boolean(),
+  stale: z.boolean(),
+  ready: z.boolean(),
+})
+export type VideoSceneClipDto = z.infer<typeof VideoSceneClipDto>
+
 /**
  * Một dự án video. `approved.*` chỉ `true` khi dấu đã duyệt bằng dấu hiện tại; `stale.*` = bước trước đã đổi so với lúc
  * viết bước này. `storyVersions` / `scriptVersions` mới nhất trước.
@@ -718,6 +814,8 @@ export const VideoProjectDto = z.object({
   museImages: z.array(VideoMuseImage),
   /** Story 10.5: một khung cho mỗi cảnh của `script.scenes`, đúng thứ tự cảnh (chưa có kịch bản → rỗng). */
   storyboard: z.object({ frames: z.array(VideoFrameDto) }),
+  /** Story 10.6: một clip cho mỗi cảnh + video ghép của dự án (mới nhất trước, ≤ `VIDEO_MONTAGES_MAX`). */
+  clips: z.object({ scenes: z.array(VideoSceneClipDto), montages: z.array(VideoJobDto) }),
   revision: z.number().int().nonnegative(),
   approved: z.object({ brief: z.boolean(), story: z.boolean(), script: z.boolean(), characters: z.boolean(), storyboard: z.boolean() }),
   stale: z.object({ story: z.boolean(), script: z.boolean(), characters: z.boolean(), storyboard: z.boolean(), prompt: z.boolean() }),
@@ -790,17 +888,15 @@ export type VideoAiRequest = z.input<typeof VideoAiRequest>
 export const RestoreVersionRequest = z.object({ revision: Revision, kind: z.enum(['story', 'script']), versionId: z.uuid() }).strict()
 export type RestoreVersionRequest = z.input<typeof RestoreVersionRequest>
 
+/** Danh sách cảnh (index 0-based) 1–`VIDEO_SCENES_MAX`, không trùng. */
+const SceneIndexes = z
+  .array(z.number().int().nonnegative())
+  .min(1, 'Chọn ít nhất 1 cảnh')
+  .max(VIDEO_SCENES_MAX, `Tối đa ${VIDEO_SCENES_MAX} cảnh`)
+  .refine((xs) => new Set(xs).size === xs.length, 'Cảnh bị trùng')
+
 /** `POST /api/v1/studio/projects/:id/storyboard/frames` (Story 10.5) — mỗi cảnh (index 0-based) một ô ảnh AI mới. */
-export const GenerateFramesRequest = z
-  .object({
-    revision: Revision,
-    scenes: z
-      .array(z.number().int().nonnegative())
-      .min(1, 'Chọn ít nhất 1 cảnh')
-      .max(VIDEO_SCENES_MAX, `Tối đa ${VIDEO_SCENES_MAX} cảnh`)
-      .refine((xs) => new Set(xs).size === xs.length, 'Cảnh bị trùng'),
-  })
-  .strict()
+export const GenerateFramesRequest = z.object({ revision: Revision, scenes: SceneIndexes }).strict()
 export type GenerateFramesRequest = z.input<typeof GenerateFramesRequest>
 
 /** `POST /api/v1/studio/projects/:id/storyboard/frames/:index/edit` — AI sửa khung đang chọn theo một câu góp ý. */
@@ -815,6 +911,36 @@ export type EditFrameRequest = z.input<typeof EditFrameRequest>
 /** `POST /api/v1/studio/projects/:id/storyboard/frames/:index/pick` — chọn một phương án làm khung. */
 export const PickFrameRequest = z.object({ revision: Revision, assetId: z.uuid() }).strict()
 export type PickFrameRequest = z.input<typeof PickFrameRequest>
+
+/** `POST /api/v1/studio/projects/:id/clips` (Story 10.6) — mỗi cảnh (index 0-based) một job `scene`; cảnh đang chạy bị bỏ qua. */
+export const CreateSceneClipsRequest = z.object({ revision: Revision, scenes: SceneIndexes }).strict()
+export type CreateSceneClipsRequest = z.input<typeof CreateSceneClipsRequest>
+
+/** `POST /api/v1/studio/projects/:id/clips/:index/prompt` — đặt bản sửa tay prompt cảnh; `null` = dùng lại bản ghép. */
+export const SceneClipPromptRequest = z
+  .object({
+    revision: Revision,
+    prompt: z
+      .string()
+      .trim()
+      .min(VIDEO_PROMPT_MIN, `Prompt tối thiểu ${VIDEO_PROMPT_MIN} ký tự`)
+      .max(VIDEO_PROMPT_MAX, `Prompt tối đa ${VIDEO_PROMPT_MAX} ký tự`)
+      .nullable(),
+  })
+  .strict()
+export type SceneClipPromptRequest = z.input<typeof SceneClipPromptRequest>
+
+/** `POST /api/v1/studio/projects/:id/clips/:index/pick` — chọn một video của một lượt làm clip của cảnh. */
+export const PickSceneClipRequest = z.object({ revision: Revision, jobId: z.uuid(), video: z.number().int().nonnegative() }).strict()
+export type PickSceneClipRequest = z.input<typeof PickSceneClipRequest>
+
+/** `POST /api/v1/studio/projects/:id/clips/:index/check` — tick / bỏ tick "Đạt" (chỉ khi cảnh đã có clip đã chọn). */
+export const CheckSceneClipRequest = z.object({ revision: Revision, checked: z.boolean() }).strict()
+export type CheckSceneClipRequest = z.input<typeof CheckSceneClipRequest>
+
+/** `POST /api/v1/studio/projects/:id/montage` — ghép các clip đã chọn thành một video (job `montage`). */
+export const CreateMontageRequest = z.object({ revision: Revision }).strict()
+export type CreateMontageRequest = z.input<typeof CreateMontageRequest>
 
 /* ---------- Request / response ---------- */
 
@@ -858,7 +984,8 @@ export const CreateVideoJobPromptRequest = z
       .min(VIDEO_PROMPT_MIN, `Prompt tối thiểu ${VIDEO_PROMPT_MIN} ký tự`)
       .max(VIDEO_PROMPT_MAX, `Prompt tối đa ${VIDEO_PROMPT_MAX} ký tự`),
     aspect: VideoAspect,
-    durationSec: VideoDuration,
+    /** Story 10.6: một lần chỉ tới `VIDEO_ONE_SHOT_MAX_SEC` (giới hạn một clip Muse). */
+    durationSec: VideoDuration.refine((d) => d <= VIDEO_ONE_SHOT_MAX_SEC, VIDEO_ONE_SHOT_TOO_LONG),
     referenceAssetIds: z
       .array(z.uuid())
       .max(VIDEO_REFERENCE_MAX, `Tối đa ${VIDEO_REFERENCE_MAX} ảnh tham khảo`)
@@ -885,33 +1012,6 @@ export function parseCreateVideoJobRequest(body: unknown): ParsedCreateVideoJobR
   const isProject = typeof body === 'object' && body !== null && 'projectId' in body
   return isProject ? CreateProjectVideoJobRequest.parse(body) : CreateVideoJobPromptRequest.parse(body)
 }
-
-/** Một video đã lưu trên Cloudinary (`url` công khai, phát / tải trực tiếp). */
-export const StudioVideoDto = z.object({ url: z.url(), bytes: z.number().int().nonnegative(), format: z.string() })
-export type StudioVideoDto = z.infer<typeof StudioVideoDto>
-
-export const VideoJobDto = z.object({
-  id: z.uuid(),
-  idea: z.string().nullable(),
-  prompt: z.string(),
-  aspect: VideoAspect,
-  durationSec: VideoDuration,
-  referenceCount: z.number().int().nonnegative(),
-  /** Ảnh tham khảo theo thứ tự gửi Muse; `url` null = ảnh đã bị xoá (Tạo lại sẽ báo lỗi ảnh). */
-  references: z.array(VideoReferenceUrl),
-  status: VideoJobStatus,
-  errorCode: VideoJobErrorCode.nullable(),
-  videos: z.array(StudioVideoDto),
-  createdAt: IsoDateTime,
-  startedAt: IsoDateTime.nullable(),
-  finishedAt: IsoDateTime.nullable(),
-  /** Brief / kịch bản lưu kèm (Story 10.2); job tự viết prompt hoặc dữ liệu cũ hỏng → null. */
-  brief: VideoBrief.nullable(),
-  script: VideoScript.nullable(),
-  /** Dự án tạo ra video (Story 10.3); null = tự viết prompt / video cũ / dự án đã xoá. */
-  projectId: z.uuid().nullable(),
-})
-export type VideoJobDto = z.infer<typeof VideoJobDto>
 
 /** `GET /api/v1/studio/jobs` — mới nhất trước, tối đa `VIDEO_JOBS_LIST_MAX`. */
 export const VideoJobsResponse = z.object({ jobs: z.array(VideoJobDto) })
@@ -1213,4 +1313,76 @@ export function pickFrameRefs(scene: Pick<VideoSceneDraft, 'speaker' | 'onScreen
   if (input.productSet) push(input.productSet.images.label, `Sản phẩm — ${PRODUCT_IMAGE_WORD.label}`, { kind: 'product', angle: 'label' })
   input.brief.references.some((r) => r.role === 'style' && push(r.assetId, 'Phong cách', { kind: 'style' }))
   return out
+}
+
+/* ---------- Ảnh gửi Muse của một clip cảnh (Story 10.6) ---------- */
+
+export interface SceneImageInput extends FrameRefInput {
+  /** Cảnh (0-based) — nhãn "Khung đầu cảnh n". */
+  index: number
+  /** Khung storyboard của cảnh — chỉ truyền khi storyboard đã duyệt; có và `ready` thì đứng đầu. */
+  frame?: string | null | undefined
+}
+
+/** Nhãn ảnh khung đầu của clip cảnh `index` (0-based). */
+export const sceneFrameLabel = (index: number) => `Khung đầu cảnh ${index + 1}`
+
+/**
+ * Chọn ≤ `VIDEO_REFERENCE_MAX` ảnh gửi Muse cho clip của MỘT cảnh (thuần — server và web dùng chung), theo thứ tự:
+ * 1. khung storyboard của cảnh (`frame`, chỉ khi storyboard đã duyệt — vai trò `frame`);
+ * 2. sản phẩm mặt trước (không có bộ → ảnh `product` đầu tiên của brief còn dùng được);
+ * 3. chân dung người nói (`scene.speaker`);
+ * 4. chân dung các vai khác trong `scene.onScreen`, theo thứ tự `c1` → `c3`;
+ * 5. sản phẩm cận nhãn (chỉ khi có bộ).
+ * Ảnh chưa `ready` / không còn / vai chưa gắn → bỏ qua, lấy ảnh kế; bỏ ảnh trùng. Nhãn như `pickMuseImages`.
+ */
+export function pickSceneImages(scene: Pick<VideoSceneDraft, 'speaker' | 'onScreen'>, ctx: SceneImageInput): MuseImagePick[] {
+  const out: MuseImagePick[] = []
+  const used = new Set<string>()
+  const push = (assetId: string | null | undefined, label: string, role: MuseImageRole): boolean => {
+    if (out.length >= VIDEO_REFERENCE_MAX || !assetId || used.has(assetId) || !ctx.isReady(assetId)) return false
+    used.add(assetId)
+    out.push({ assetId, label, role })
+    return true
+  }
+  const portrait = (key: VideoCastKey) => {
+    const member = ctx.cast.find((c) => c.key === key)
+    if (!member) return
+    const name = member.name.trim() || 'Nhân vật'
+    push(ctx.portraits[key], `${name} — chân dung`, { kind: 'character', key, name })
+  }
+  push(ctx.frame, sceneFrameLabel(ctx.index), { kind: 'frame' })
+  if (ctx.productSet) push(ctx.productSet.images.front, `Sản phẩm — ${PRODUCT_IMAGE_WORD.front}`, { kind: 'product', angle: 'front' })
+  else ctx.brief.references.some((r) => r.role === 'product' && push(r.assetId, 'Sản phẩm', { kind: 'product', angle: null }))
+  if (scene.speaker) portrait(scene.speaker)
+  for (const key of VIDEO_CAST_KEYS) if (key !== scene.speaker && scene.onScreen.includes(key)) portrait(key)
+  if (ctx.productSet) push(ctx.productSet.images.label, `Sản phẩm — ${PRODUCT_IMAGE_WORD.label}`, { kind: 'product', angle: 'label' })
+  return out
+}
+
+/* ---------- Story 10.6: điều kiện tạo clip từng cảnh ---------- */
+
+export const CLIPS_NEED_SCRIPT = 'Duyệt kịch bản (bước Kịch bản) trước khi tạo từng cảnh'
+export const CLIPS_SCRIPT_STALE = 'Kịch bản cũ hơn bước trước — xem lại rồi duyệt kịch bản trước khi tạo từng cảnh'
+export const CLIPS_NEED_CHARACTERS = 'Duyệt nhân vật (bước Nhân vật) trước khi tạo từng cảnh'
+export const CLIPS_NEED_PROMPT = 'Ghép prompt (bước Video) trước khi tạo từng cảnh'
+export const CLIPS_PROMPT_STALE = 'Prompt đã cũ — bấm "Viết lại" hoặc "Giữ nguyên" ở đầu bước Video trước khi tạo từng cảnh'
+
+/**
+ * Lý do chưa tạo được clip từng cảnh (null = được), theo thứ tự bước: kịch bản đã duyệt và không cũ → nhân vật đã duyệt và
+ * không cũ → prompt từng cảnh đã có (`prompted`) → prompt không cũ. Dùng chung server (400 path `clips`) và web (khoá nút).
+ */
+export function sceneClipsBlocker(
+  p: {
+    approved: { script: boolean; characters: boolean }
+    stale: { script: boolean; characters: boolean; prompt: boolean }
+  },
+  prompted: boolean,
+): string | null {
+  if (!p.approved.script) return CLIPS_NEED_SCRIPT
+  if (p.stale.script) return CLIPS_SCRIPT_STALE
+  if (!p.approved.characters || p.stale.characters) return CLIPS_NEED_CHARACTERS
+  if (!prompted) return CLIPS_NEED_PROMPT
+  if (p.stale.prompt) return CLIPS_PROMPT_STALE
+  return null
 }

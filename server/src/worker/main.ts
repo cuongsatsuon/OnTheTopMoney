@@ -36,7 +36,7 @@ import {
 import { handleEvent } from '../modules/notifications/index.ts'
 import { handlePrivacyEvent, resumeStalledRequests, sweepRemovedPages } from '../modules/privacy/index.ts'
 import { handleKnowledgeExtractJob, handleProfilesEvent } from '../modules/profiles/index.ts'
-import { handleGenerateJob as handleStudioGenerateJob, studioKeptImageIds, sweepStaleVideoJobs } from '../modules/studio/index.ts'
+import { handleConcatJob as handleStudioConcatJob, handleGenerateJob as handleStudioGenerateJob, studioKeptImageIds, sweepStaleVideoJobs } from '../modules/studio/index.ts'
 import { handleRouteJob, handleWebhooksPurge, markEventFailed, routeWebhookEvent, runHealthCheck } from '../modules/webhooks/index.ts'
 import { HEARTBEAT_INTERVAL_MS, writeHeartbeat } from './heartbeat.ts'
 import { resolveSweepMode, runRetention, sweepOrphanFiles } from './retention.ts'
@@ -355,6 +355,14 @@ try {
           job as JobWithMetadata<unknown>,
         )
         logger.debug({ jobId: job.id, result }, 'studio.generate')
+      },
+      // Story 10.6: ghép video từ các clip cảnh đã chọn (ffmpeg ở sidecar → Cloudinary). Lỗi tạm có thể retry 1 lần.
+      'studio.concat': async (job) => {
+        const result = await handleStudioConcatJob(
+          { db: dbHandle.db, studio, media, log: logger.child({ component: 'studio_concat' }) },
+          job as JobWithMetadata<unknown>,
+        )
+        logger.debug({ jobId: job.id, result }, 'studio.concat')
       },
       // Story 10.1: chốt video kẹt (worker chết giữa chừng / job hết hạn).
       'studio.sweep': async () => {

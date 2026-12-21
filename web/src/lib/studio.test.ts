@@ -3,6 +3,8 @@
 // (studio-project.ts): dấu từng bước + mở bước, body lưu tự động, câu lỗi, ảnh brief, cốt truyện / dàn vai (xoá vai đổi
 // khoá trong kịch bản), bảng cảnh (mở đầu, người nói, trong cảnh, thêm / xoá cảnh, âm tiết từng cảnh), ô giây. Story 10.5:
 // storyboard (hỏi lại khi còn khung đang tạo, cảnh còn thiếu khung, dòng "Dùng: …", câu khung mở đầu ở bước Video).
+// Story 10.6: từng cảnh rồi ghép (hỏi lại khi còn clip / video ghép đang chạy, cảnh còn thiếu clip, trạng thái nút Ghép,
+// chỉ video một lần ≤ 30 giây mới Tạo lại, thời lượng thẻ Tự viết prompt).
 import {
   CreateVideoJobRequest,
   PatchVideoProjectRequest,
@@ -16,6 +18,7 @@ import {
   type VideoFrameDto,
   type VideoJobDto,
   type VideoProjectDto,
+  type VideoSceneClipDto,
   type VideoSceneDraft,
   type VideoScriptDraft,
   type VideoStoryDraft,
@@ -23,11 +26,14 @@ import {
 import { describe, expect, it } from 'vitest'
 import { ApiError } from './api'
 import {
+  DURATION_OPTIONS,
   EMPTY_MANUAL,
+  ONE_SHOT_DURATION_OPTIONS,
   STUDIO_LEGACY_DRAFT_KEY,
   STUDIO_POLL_MS,
   addManualRef,
   canAddReference,
+  canRecreateJob,
   canReuseScript,
   clearLegacyDraft,
   formatBytes,
@@ -36,6 +42,7 @@ import {
   jobsPollInterval,
   manualJobBody,
   museCardState,
+  oneShotAllowed,
   projectPath,
   promptIssue,
   recreateJobBody,
@@ -49,6 +56,13 @@ import {
   addSceneAfter,
   canOpenTab,
   castLabel,
+  CLIPS_POLL_MS,
+  clipsPollInterval,
+  clipsToGenerate,
+  montageState,
+  projectPollInterval,
+  sceneListText,
+  takeStatusText,
   FRAME_ASPECT_CLASS,
   STORYBOARD_POLL_MS,
   editOf,
@@ -111,6 +125,8 @@ const STORY: VideoStoryDraft = {
 }
 const JOB = {
   id: '0190a0a0-0000-7000-8000-0000000000aa',
+  kind: 'full',
+  sceneIndex: null,
   idea: 'Serum buổi sáng',
   prompt: 'Prompt cũ dài đủ',
   aspect: '9:16',
@@ -300,7 +316,7 @@ describe('lib/studio-project: thanh bước, lưu tự động, lỗi', () => {
     expect(parseSecondsInput('6,5', 4)).toBe(6.5)
     expect(parseSecondsInput('7.25', 4)).toBe(7.3)
     expect(parseSecondsInput('-2', 4)).toBe(0)
-    expect(parseSecondsInput('99', 4)).toBe(30)
+    expect(parseSecondsInput('99', 4)).toBe(60)
     expect(parseSecondsInput('0', 4)).toBe(0)
   })
 })
@@ -445,5 +461,59 @@ describe('lib/studio-project: storyboard (Story 10.5)', () => {
     expect(museFrameNote(approved(true, []))).toBe('Khung cảnh 1 chưa dùng được → Muse tự dựng cảnh; tạo lại khung cảnh 1')
     expect(museFrameNote(approved(false))).toBe('Chưa duyệt storyboard → Muse tự dựng cảnh')
     expect(FRAME_ASPECT_CLASS).toEqual({ '9:16': 'aspect-[9/16]', '1:1': 'aspect-square', '16:9': 'aspect-video' })
+  })
+})
+
+describe('lib/studio-project: từng cảnh rồi ghép (Story 10.6)', () => {
+  const take = (status: VideoJobDto['status'], id = JOB.id): VideoJobDto => ({ ...(JOB as VideoJobDto), id, kind: 'scene', sceneIndex: 0, status })
+  const clip = (index: number, over: Partial<VideoSceneClipDto> = {}): VideoSceneClipDto => ({
+    index,
+    prompt: 'Prompt cảnh đủ dài',
+    promptManual: false,
+    images: [],
+    takes: [],
+    pick: null,
+    checked: false,
+    stale: false,
+    ready: false,
+    ...over,
+  })
+  const holder = (scenes: VideoSceneClipDto[], montages: VideoJobDto[] = []) => ({ clips: { scenes, montages }, storyboard: { frames: [] } })
+  const done = (index: number, over: Partial<VideoSceneClipDto> = {}) =>
+    clip(index, { takes: [take('done')], pick: { jobId: JOB.id, video: 0 }, ready: true, ...over })
+
+  it('hỏi lại mỗi 5 giây khi còn clip / video ghép đang chờ / đang tạo; khung đang tạo (3 giây) ưu tiên', () => {
+    expect(clipsPollInterval(undefined)).toBe(false)
+    expect(clipsPollInterval(holder([done(0)]))).toBe(false)
+    expect(clipsPollInterval(holder([clip(0, { takes: [take('queued')] })]))).toBe(CLIPS_POLL_MS)
+    expect(clipsPollInterval(holder([done(0)], [{ ...take('running'), kind: 'montage', sceneIndex: null }]))).toBe(CLIPS_POLL_MS)
+    expect(projectPollInterval(holder([clip(0, { takes: [take('running')] })]))).toBe(CLIPS_POLL_MS)
+    const pendingFrame = { index: 0, image: { assetId: REF, url: null, status: 'pending' as const, errorCode: null }, candidates: [], stale: false, refs: [] }
+    expect(projectPollInterval({ ...holder([clip(0, { takes: [take('running')] })]), storyboard: { frames: [pendingFrame] } })).toBe(STORYBOARD_POLL_MS)
+    expect(projectPollInterval(undefined)).toBe(false)
+  })
+
+  it('cảnh còn thiếu = chưa có clip đã chọn và không còn lượt đang chạy; nút Ghép cần mọi cảnh có clip (≥ 2 cảnh)', () => {
+    const scenes = [done(0, { checked: true }), clip(1), clip(2, { takes: [take('running')] }), clip(3, { takes: [take('failed')] }), done(4, { stale: true })]
+    expect(clipsToGenerate(holder(scenes))).toEqual([1, 3])
+    expect(montageState(holder(scenes))).toEqual({ ready: false, missing: [1, 2, 3], unchecked: [4], stale: [4], running: false })
+    expect(montageState(holder([done(0, { checked: true }), done(1)]))).toMatchObject({ ready: true, missing: [], unchecked: [1] })
+    expect(montageState(holder([done(0)])).ready).toBe(false)
+    expect(sceneListText([0, 2, 3])).toBe('1, 3, 4')
+    expect(takeStatusText({ status: 'queued' })).toBe('Đang chờ tới lượt…')
+    expect(takeStatusText({ status: 'running' })).toContain('Muse đang tạo clip')
+    expect(takeStatusText({ status: 'done' })).toBeNull()
+  })
+
+  it('một lần chỉ tới 30 giây: thẻ Tự viết prompt, Tạo lại; video ghép / clip cảnh không Tạo lại', () => {
+    expect(DURATION_OPTIONS.map((o) => o.id)).toEqual(['5', '10', '15', '20', '30', '45', '60'])
+    expect(ONE_SHOT_DURATION_OPTIONS.map((o) => o.id)).toEqual(['5', '10', '15', '20', '30'])
+    expect([oneShotAllowed(30), oneShotAllowed(45)]).toEqual([true, false])
+    const job = JOB as VideoJobDto
+    expect(canRecreateJob(job)).toBe(true)
+    expect(canRecreateJob({ ...job, kind: 'montage' })).toBe(false)
+    expect(canRecreateJob({ ...job, kind: 'scene' })).toBe(false)
+    expect(canRecreateJob({ ...job, durationSec: 45 })).toBe(false)
+    expect(jobMeta({ aspect: '9:16', durationSec: 29.5, referenceCount: 0 })).toBe('9:16 · 29,5 giây')
   })
 })

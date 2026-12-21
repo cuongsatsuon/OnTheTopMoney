@@ -21,11 +21,14 @@ Mọi route trừ `GET /health` đòi header `X-Studio-Token` = `VIDEO_STUDIO_TO
 | `POST /auth/confirm {otp}` | xác nhận, lưu phiên (mã hoá Fernet, file 0600) |
 | `POST /auth/logout` | xoá phiên |
 | `POST /generate {jobRef, prompt, images, minVideos, timeoutSec}` | tạo video (một lượt một lúc) vào `outputs/<jobRef>/` |
+| `POST /concat {jobRef, clips: [{url}], width, height}` | Story 10.6: tải 2–12 clip (https, host trong `VIDEO_STUDIO_FETCH_HOSTS`), chuẩn hoá + nối bằng ffmpeg → `outputs/<jobRef>/video-1.mp4`, trả `{files, durationSec}` |
 | `GET /files/<jobRef>/<video-N.ext>` | tải video |
 | `DELETE /files/<jobRef>` | xoá thư mục video của job |
 
 Biến môi trường: `VIDEO_STUDIO_TOKEN` (≥ 32 ký tự), `VIDEO_STUDIO_STATE_KEY` (khoá Fernet), `VIDEO_STUDIO_STATE_DIR`
-(mặc định `/data`). Không log OTP, email, cookie, token, prompt.
+(mặc định `/data`), `VIDEO_STUDIO_FETCH_HOSTS` (Story 10.6, mặc định `res.cloudinary.com`). Ghép video cần `ffmpeg` +
+`ffprobe` trong PATH (image đã cài; máy dev: `brew install ffmpeg` — test ffmpeg thật tự bỏ qua khi thiếu). Không log OTP,
+email, cookie, token, prompt, URL clip.
 
 ## Chạy ở máy dev
 
