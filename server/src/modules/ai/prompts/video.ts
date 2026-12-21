@@ -7,6 +7,9 @@
 //   vật gắn với vai `c1`), mỗi vai một dòng `«tên»: <mô tả>`, từng cảnh có mốc giây ("Hard cut to" từ cảnh 2) + lời tiếng
 //   Việt NGUYÊN VĂN kèm tên người nói, dòng giọng / nhạc. Quá dài → bớt `look` trước, rồi mô tả vai, rồi mô tả cảnh; không
 //   bao giờ cắt lời.
+//   Story 10.4: dòng ảnh theo đúng `museImages` của dự án (`pickMuseImages`): ảnh sản phẩm ghi góc (mặt trước / mặt bên /
+//   cận nhãn) + giữ đúng logo, chữ; ảnh nhân vật ghi tên vai đã gắn. Mô tả vai cho model dịch lấy `look` / `voice` của
+//   nhân vật thư viện đã gắn (bên gọi thay vào `cast`), tên vẫn là tên vai.
 // - `buildMuseVideoPrompt`: prompt gửi Muse lúc tạo — prompt (ghép hoặc chủ shop tự gõ / sửa) + dòng định dạng (khung
 //   hình, thời lượng — Muse không có tham số riêng) + giữ đúng sản phẩm khi có ảnh tham khảo + không chữ / watermark.
 // Thuần, không I/O; không log prompt.
@@ -14,6 +17,7 @@ import {
   VIDEO_AI_PROMPT_MAX,
   VIDEO_FORMAT_LABEL,
   VIDEO_PROMPT_MAX,
+  type MuseImageRole,
   type VideoAspect,
   type VideoBrief,
   type VideoCastMember,
@@ -74,9 +78,11 @@ type CastForPrompt = Pick<VideoCastMember, 'key' | 'name' | 'role' | 'look' | 'v
 export interface VideoScenesContext {
   brief: Pick<VideoBrief, 'productName' | 'format' | 'voice' | 'aspect' | 'durationSec' | 'references'>
   script: { scenes: readonly SceneForPrompt[] }
-  /** Dàn vai của cốt truyện đã duyệt (Story 10.3). */
+  /** Dàn vai của cốt truyện đã duyệt (Story 10.3); Story 10.4: `look` / `voice` của nhân vật đã gắn thay vào. */
   cast: readonly CastForPrompt[]
   brand: VideoBrand | null
+  /** Story 10.4: ảnh gửi Muse theo thứ tự (`museImages`); không có → theo `brief.references` như 10.3. */
+  images?: readonly { role: MuseImageRole }[] | undefined
 }
 
 export function videoScenesInstructions(): string {
@@ -97,6 +103,18 @@ export function videoScenesInstructions(): string {
 }
 
 const ROLE_NAME = { product: 'product photo', character: 'photo of character c1', style: 'style reference' } as const
+const PRODUCT_ANGLE_WORD = { front: 'front', side: 'side', label: 'label close-up' } as const
+
+/** Vai trò ảnh của 10.3 (`brief.references`) → vai trò ảnh của 10.4. */
+const roleOfReference = (role: VideoBrief['references'][number]['role'], leadName: string): MuseImageRole =>
+  role === 'product' ? { kind: 'product', angle: null } : role === 'character' ? { kind: 'character', key: 'c1', name: leadName } : { kind: 'style' }
+
+/** Mô tả ngắn một ảnh cho model dịch cảnh. */
+function imageName(role: MuseImageRole): string {
+  if (role.kind === 'product') return role.angle ? `product photo (${PRODUCT_ANGLE_WORD[role.angle]})` : ROLE_NAME.product
+  if (role.kind === 'character') return `photo of character ${role.key}`
+  return ROLE_NAME.style
+}
 
 /** Nhãn lời của một cảnh cho model dịch (model không thấy lời). */
 function speechLabel(voice: VideoBrief['voice'], s: SceneForPrompt): string {
@@ -115,9 +133,10 @@ export function videoScenesInput(ctx: VideoScenesContext): string {
     ctx.cast.length
       ? ['Cast (Vietnamese):', ...ctx.cast.map((c) => `${c.key} = ${quoted(c.name)}${c.role ? `, role ${quoted(c.role)}` : ''}; look ${quoted(c.look)}${c.voice ? `; voice ${quoted(c.voice)}` : ''}`)].join('\n')
       : 'Cast: none (no person, or only hands holding the product).',
-    brief.references.length
-      ? `Reference images: ${brief.references.map((r, i) => `Image ${i + 1} = ${ROLE_NAME[r.role]}`).join('; ')}.`
-      : 'Reference images: none.',
+    (() => {
+      const roles = ctx.images ? ctx.images.map((im) => im.role) : brief.references.map((r) => roleOfReference(r.role, ''))
+      return roles.length ? `Reference images: ${roles.map((r, i) => `Image ${i + 1} = ${imageName(r)}`).join('; ')}.` : 'Reference images: none.'
+    })(),
     b?.industry ? `Industry: ${quoted(b.industry)}` : '',
     b?.tones.length ? `Brand tone: ${quoted(b.tones.join(', '))}` : '',
     b?.colors.length ? `Brand colors: ${quoted(b.colors.join(', '))}` : '',
@@ -215,11 +234,23 @@ export interface AssembleMusePromptInput {
   cast: readonly Pick<VideoCastMember, 'key' | 'name'>[]
   /** Đầu ra `parseVideoScenesOutput` (cùng số cảnh với `script.scenes`, cùng số vai với `cast`). */
   scenes: VideoScenesOutput
+  /** Story 10.4: ảnh gửi Muse theo thứ tự (`museImages`); không có → theo `brief.references` như 10.3. */
+  images?: readonly { role: MuseImageRole }[] | undefined
+}
+
+/** Một dòng "Image N is …" theo vai trò ảnh. */
+function imageLine(n: number, role: MuseImageRole, product: string): string {
+  if (role.kind === 'product') {
+    const angle = role.angle ? ` (${PRODUCT_ANGLE_WORD[role.angle]})` : ''
+    return `Image ${n} is the product ${product}${angle} — keep it exactly as shown, including logo and text.`
+  }
+  if (role.kind === 'character') return `Image ${n} is ${role.name.trim() ? quoted(role.name) : 'the presenter'} — same face, hair and outfit in every shot.`
+  return `Image ${n} is a style reference only.`
 }
 
 /**
- * Ghép prompt Muse theo khuôn cố định (thứ tự): `look` → dòng ảnh tham khảo theo thứ tự đính kèm (ảnh nhân vật gắn với
- * `c1`) → mỗi vai một dòng `«tên»: <mô tả>` → mỗi cảnh `"<start>–<end> s: <cảnh>"` (từ cảnh 2 "Hard cut to") + lời tiếng
+ * Ghép prompt Muse theo khuôn cố định (thứ tự): `look` → dòng ảnh tham khảo theo thứ tự đính kèm (`images` của 10.4, không
+ * có thì `brief.references` — ảnh nhân vật gắn với `c1`) → mỗi vai một dòng `«tên»: <mô tả>` → mỗi cảnh `"<start>–<end> s: <cảnh>"` (từ cảnh 2 "Hard cut to") + lời tiếng
  * Việt nguyên văn (`«tên» says in Vietnamese: "…"` / `Vietnamese voiceover: "…"`) → dòng giọng → dòng nhạc.
  * Dài quá `max`: bớt `look` trước, rồi mô tả vai (dài nhất trước), rồi mô tả cảnh dài nhất; vẫn quá → bỏ dòng cuối ở ranh
  * giới dòng (không bao giờ cắt giữa lời).
@@ -228,13 +259,13 @@ export function assembleMusePrompt(input: AssembleMusePromptInput, max: number =
   const { brief, script, cast } = input
   const product = quoted(brief.productName)
   const lead = cast.find((c) => c.key === 'c1')
-  const imageLines = brief.references.map((r, i) =>
-    r.role === 'product'
-      ? `Image ${i + 1} is the product ${product} — keep it exactly as shown.`
-      : r.role === 'character'
-        ? `Image ${i + 1} is ${lead ? quoted(lead.name) : 'the presenter'} — same face, hair and outfit in every shot.`
-        : `Image ${i + 1} is a style reference only.`,
-  )
+  const imageLines = input.images
+    ? input.images.map((im, i) => imageLine(i + 1, im.role, product))
+    : brief.references.map((r, i) =>
+        r.role === 'product'
+          ? `Image ${i + 1} is the product ${product} — keep it exactly as shown.`
+          : imageLine(i + 1, roleOfReference(r.role, lead?.name ?? ''), product),
+      )
   const speech = (s: SceneForPrompt) => {
     const text = oneLine(s.line)
     if (brief.voice === 'none' || !text) return ''

@@ -2,7 +2,8 @@
 // Cloudinary giả (không gọi mạng). Phủ: bấm sinh ảnh (4 ô `pending` + 4 job cùng transaction), body sai, chặn trước (kho /
 // khoá / hạn mức), job thành công (gateway `image_generate`, JPEG sRGB không EXIF, `ai_usage`, `media_asset.created`), bị
 // từ chối, lỗi tạm (retry / lần cuối), lỗi khác (hết hạn mức, kho lỗi — không retry), ô không còn chờ, huỷ job, đọc
-// trạng thái (thứ tự, id lạ, ô kẹt quá 15 phút), gắn ảnh chưa xong vào nháp, cron dọn ảnh, 401.
+// trạng thái (thứ tự, id lạ, ô kẹt quá 15 phút), gắn ảnh chưa xong vào nháp, cron dọn ảnh, 401. Story 10.4:
+// `requestPromptImages` (ô + job có `size` cùng transaction, `onWrite` ném → không ghi gì, chặn trước) + job dùng `size`.
 import { randomBytes } from 'node:crypto'
 import { ErrorResponse, GeneratedImagesResponse, IMAGE_PENDING_MS, PostDto, type EventName } from '@ottm/shared'
 import type { FastifyInstance } from 'fastify'
@@ -21,6 +22,7 @@ import {
   gcOrphanMedia,
   generateImageAsset,
   handleImageGenerateJob,
+  requestPromptImages,
 } from '../src/modules/content/index.ts'
 import { DEFAULT_OPENAI_PREFS, createSession, setOpenAiPrefs } from '../src/modules/settings/index.ts'
 import { createDb, newId, type DbHandle } from '../src/platform/db/index.ts'
@@ -214,6 +216,45 @@ describe('POST /media-assets/generate', () => {
   })
 })
 
+describe('requestPromptImages (Story 10.4)', () => {
+  const reqDeps = () => ({ db: handle.db, cipher, media, jobs })
+
+  it('count ô pending (source=ai, prompt, tham khảo) + job `{mediaAssetId, size}` cùng transaction; onWrite ném → không ô, không job', async () => {
+    const ref = (await generateOk())[0]!
+    await run(ref)
+    const ids = await requestPromptImages(reqDeps(), { prompt: 'Same person as the reference image.', referenceId: ref, count: 2, size: '1024x1536' })
+    expect(ids).toHaveLength(2)
+    const rows = await handle.sql<{ id: string; source: string; status: string; prompt: string; reference_asset_id: string | null }[]>`
+      select id, source, status, prompt, reference_asset_id from media_assets where id in ${handle.sql(ids)}`
+    expect(rows.map((r) => [r.source, r.status, r.prompt, r.reference_asset_id])).toEqual(Array(2).fill(['ai', 'pending', 'Same person as the reference image.', ref]))
+    const jobRows = await handle.sql<{ data: { mediaAssetId: string; size?: string } }[]>`select data from pgboss.job where name = 'content.image.generate'`
+    expect(jobRows.filter((j) => ids.includes(j.data.mediaAssetId)).map((j) => j.data.size)).toEqual(['1024x1536', '1024x1536'])
+    const before = await counts()
+    let seen: string[] = []
+    await expect(
+      requestPromptImages(reqDeps(), { prompt: 'x', count: 1, size: '1024x1024' }, async (_tx, written) => {
+        seen = written
+        throw new Error('rollback')
+      }),
+    ).rejects.toThrow('rollback')
+    expect(seen).toHaveLength(1)
+    expect(await counts()).toEqual(before)
+    expect(openai.imageRequests).toHaveLength(1)
+  })
+
+  it('chặn trước như "Tạo ảnh AI": kho chưa cấu hình, thiếu khoá, ảnh tham khảo chưa ready → không ghi gì', async () => {
+    const noMedia = { ...reqDeps(), media: createMediaStores({ CLOUDINARY_FOLDER: 'ottm-test' }) }
+    await expect(requestPromptImages(noMedia, { prompt: 'p', count: 1, size: '1024x1024' })).rejects.toMatchObject({ code: 'MEDIA_NOT_CONFIGURED' })
+    const pending = await pendingAsset()
+    await expect(requestPromptImages(reqDeps(), { prompt: 'p', referenceId: pending, count: 1, size: '1024x1024' })).rejects.toMatchObject({
+      code: 'VALIDATION_FAILED',
+    })
+    await handle.sql`delete from secrets where name = 'openai_api_key'`
+    await expect(requestPromptImages(reqDeps(), { prompt: 'p', count: 1, size: '1024x1024' })).rejects.toMatchObject({ code: 'OPENAI_KEY_MISSING' })
+    expect(await counts()).toMatchObject({ assets: 1, jobs: 0 })
+  })
+})
+
 /* ---------- Job ---------- */
 
 describe('job content.image.generate', () => {
@@ -241,6 +282,14 @@ describe('job content.image.generate', () => {
     await setOpenAiPrefs(handle.db, events, { ...DEFAULT_OPENAI_PREFS, imageSize: '1536x1024' })
     expect(await run(await pendingAsset())).toBe('ready')
     expect(openai.imageRequests.map((r) => r.size)).toEqual(['1024x1024', '1536x1024'])
+  })
+
+  it('Story 10.4: payload `size` thắng Cài đặt; `size` lạ → theo Cài đặt', async () => {
+    await setOpenAiPrefs(handle.db, events, { ...DEFAULT_OPENAI_PREFS, imageSize: '1536x1024' })
+    const [a, b] = [await pendingAsset(), await pendingAsset()]
+    expect(await handleImageGenerateJob(deps(), { data: { mediaAssetId: a, size: '1024x1536' }, retryCount: 0, retryLimit: 2 })).toBe('ready')
+    expect(await handleImageGenerateJob(deps(), { data: { mediaAssetId: b, size: '999x999' }, retryCount: 0, retryLimit: 2 })).toBe('ready')
+    expect(openai.imageRequests.map((r) => r.size)).toEqual(['1024x1536', '1536x1024'])
   })
 
   it('OpenAI từ chối (moderation_blocked) → failed IMAGE_REJECTED + media_asset.failed, không retry', async () => {

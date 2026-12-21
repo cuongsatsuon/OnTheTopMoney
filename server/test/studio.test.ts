@@ -11,6 +11,8 @@ import { randomBytes } from 'node:crypto'
 import {
   ErrorResponse,
   MediaAssetDto,
+  StudioCharacterDto,
+  StudioProductSetDto,
   StudioStatusResponse,
   VIDEO_ACTIVE_JOBS_MAX,
   VideoJobDto,
@@ -40,7 +42,7 @@ import {
   VIDEO_QUEUED_STALE_MS,
   VIDEO_RUNNING_STALE_MS,
   handleGenerateJob,
-  studioReferenceImageIds,
+  studioKeptImageIds,
   sweepStaleVideoJobs,
 } from '../src/modules/studio/index.ts'
 import { createDb, type DbHandle } from '../src/platform/db/index.ts'
@@ -70,6 +72,8 @@ let cookie: string
 async function cleanup() {
   await handle.sql`delete from video_jobs`
   await handle.sql`delete from video_projects`
+  await handle.sql`delete from studio_characters`
+  await handle.sql`delete from studio_product_sets`
   await handle.sql`delete from media_assets`
   await handle.sql`delete from ai_usage`
   await handle.sql`delete from ai_reservations`
@@ -312,14 +316,30 @@ const SCENES_OUT = (scenes: number, characters: number) => ({
   scenes: Array.from({ length: scenes }, (_, i) => `Shot ${i + 1} of Lan with the product`),
 })
 const pathOf = (res: { json(): unknown }) => (errorOf(res).details as { path: (string | number)[] }[] | undefined)?.[0]?.path
+const messagesOf = (res: { json(): unknown }) => ((errorOf(res).details as { message: string }[] | undefined) ?? []).map((d) => d.message)
+
+/** Story 10.4: nhân vật thư viện có chân dung chính `ready` (ảnh tải lên + xác nhận đồng ý). */
+async function readyCharacter(name = 'Lan', look = 'Cô gái mặc áo dài đỏ, tóc dài', voice = 'nữ, giọng Huế'): Promise<StudioCharacterDto> {
+  const res = await api('POST', '/api/v1/studio/characters', { name, look, voice })
+  expect(res.statusCode, res.body).toBe(201)
+  const created = StudioCharacterDto.parse(res.json())
+  const img = await upload()
+  const ready = await api('PATCH', `/api/v1/studio/characters/${created.id}`, { revision: created.revision, consent: true, angles: { front: img.id } })
+  expect(ready.statusCode, ready.body).toBe(200)
+  return StudioCharacterDto.parse(ready.json())
+}
+/** Gắn vai → nhân vật rồi duyệt bước nhân vật. */
+async function charactersApproved(p: VideoProjectDto, links: Record<string, string>) {
+  return project(await call(await patch(p, { characterLinks: links }), '/approve', { step: 'characters' }))
+}
 
 describe('Dự án video: CRUD, lưu tự động, 409', () => {
   it('tạo {} → 201 brief nháp mặc định, revision 0, chưa duyệt; danh sách; xem; 404; 401', async () => {
     const p = await newProject()
     expect(p).toMatchObject({ title: 'Dự án mới', revision: 0, story: null, script: null, prompt: null, promptManual: false, storyVersions: [], scriptVersions: [] })
     expect(p.brief).toMatchObject({ productName: '', idea: '', format: 'ugc_review', voice: 'voiceover', aspect: '9:16', durationSec: 15, description: '' })
-    expect(p.approved).toEqual({ brief: false, story: false, script: false })
-    expect(p.stale).toEqual({ story: false, script: false, prompt: false })
+    expect(p.approved).toEqual({ brief: false, story: false, script: false, characters: false })
+    expect(p.stale).toEqual({ story: false, script: false, characters: false, prompt: false })
     const list = VideoProjectsResponse.parse((await api('GET', '/api/v1/studio/projects')).json()).projects
     expect(list).toEqual([{ id: p.id, title: 'Dự án mới', productName: '', step: 'brief', updatedAt: p.updatedAt }])
     expect((await project(await api('GET', P(p.id)))).id).toBe(p.id)
@@ -473,7 +493,7 @@ describe('Dự án video: duyệt, cốt truyện, kịch bản, phiên bản', 
   it('Brief đổi sau khi duyệt: bỏ duyệt brief; duyệt lại → cốt truyện "đã đổi"; Giữ nguyên → hết, không gọi AI', async () => {
     const p = await scriptApproved()
     const edited = await patch(p, { brief: { ...BRIEF, offer: 'Giảm 30%' } })
-    expect(edited.approved).toEqual({ brief: false, story: false, script: false })
+    expect(edited.approved).toEqual({ brief: false, story: false, script: false, characters: false })
     const re = await project(await call(edited, '/approve', { step: 'brief' }))
     expect(re.stale).toMatchObject({ story: true })
     const calls = openai.responseRequests.length
@@ -539,10 +559,30 @@ describe('Dự án video: ghép prompt, Tạo nhanh, Dùng lại kịch bản', 
   it('Ghép prompt 2 vai: dòng từng vai, «Lan» / «Minh» nói nguyên văn; AI không thấy lời; studio_prompt; lệch số vai → 502; chưa duyệt kịch bản → 400', async () => {
     const early = await call(await storyApproved(TWO_STORY), '/prompt')
     expect([early.statusCode, pathOf(early)]).toEqual([400, ['script']])
-    const p = await scriptApproved(TWO_STORY, TWO_SCRIPT)
+    const scripted = await scriptApproved(TWO_STORY, TWO_SCRIPT)
+    // Story 10.4: chưa duyệt nhân vật → 400 path characterLinks, không gọi AI.
+    const calls = openai.responseRequests.length
+    const noCharacters = await call(scripted, '/prompt')
+    expect([noCharacters.statusCode, pathOf(noCharacters)]).toEqual([400, ['characterLinks']])
+    expect(openai.responseRequests.length).toBe(calls)
+    const lan = await readyCharacter('Lan thư viện', 'Cô gái mặc áo dài đỏ, tóc dài', 'nữ, giọng Huế')
+    const minh = await readyCharacter('Minh thư viện', 'Chàng trai đeo kính, áo thun đen', '')
+    const p = await charactersApproved(scripted, { c1: lan.id, c2: minh.id })
+    expect(p.museImages.map((m) => [m.assetId, m.label])).toEqual([
+      [lan.angles.front!.assetId, 'Lan — chân dung'],
+      [minh.angles.front!.assetId, 'Minh — chân dung'],
+    ])
     aiJson(SCENES_OUT(4, 2))
     const withPrompt = await project(await call(p, '/prompt'))
     const prompt = withPrompt.prompt!
+    expect(prompt).toContain('Image 1 is «Lan» — same face, hair and outfit in every shot.')
+    expect(prompt).toContain('Image 2 is «Minh» — same face, hair and outfit in every shot.')
+    // Mô tả vai cho model dịch lấy look / voice của nhân vật đã gắn (giọng trống → giữ giọng của vai); tên vẫn là tên vai.
+    const input = JSON.stringify(openai.responseRequests.at(-1))
+    expect(input).toContain('c1 = «Lan», role «khách hàng»; look «Cô gái mặc áo dài đỏ, tóc dài»; voice «nữ, giọng Huế»')
+    expect(input).toContain('c2 = «Minh», role «bạn trai»; look «Chàng trai đeo kính, áo thun đen»; voice «nam, giọng Hà Nội»')
+    expect(input).toContain('Image 1 = photo of character c1; Image 2 = photo of character c2')
+    expect(input).not.toContain('Lan thư viện')
     expect(prompt).toContain('«Lan»: Character 1: a Vietnamese person, casual outfit, warm voice.')
     expect(prompt).toContain('«Minh»: Character 2')
     expect(prompt).toContain('0.0–8.0 s: Shot 1 of Lan with the product. «Minh» says in Vietnamese: "Da em sao mịn vậy?"')
@@ -562,8 +602,12 @@ describe('Dự án video: ghép prompt, Tạo nhanh, Dùng lại kịch bản', 
     sidecar.loggedIn = true
     const [img] = [await upload()]
     const brief: VideoBriefInput = { ...BRIEF, references: [{ assetId: img.id, role: 'product' }] }
-    const p = await scriptApproved(STORY_OUT, SCRIPT_OUT, brief)
-    expect(p.references).toEqual([{ assetId: img.id, url: img.url }])
+    const scripted = await scriptApproved(STORY_OUT, SCRIPT_OUT, brief)
+    expect(scripted.references).toEqual([{ assetId: img.id, url: img.url }])
+    const noCharacters = await api('POST', '/api/v1/studio/jobs', { projectId: scripted.id })
+    expect([noCharacters.statusCode, pathOf(noCharacters), messagesOf(noCharacters)]).toEqual([400, ['projectId'], ['Duyệt nhân vật trước khi tạo video']])
+    const lan = await readyCharacter()
+    const p = await charactersApproved(scripted, { c1: lan.id })
     const noPrompt = await api('POST', '/api/v1/studio/jobs', { projectId: p.id })
     expect([noPrompt.statusCode, pathOf(noPrompt)]).toEqual([400, ['projectId']])
     aiJson(SCENES_OUT(5, 1))
@@ -571,7 +615,21 @@ describe('Dự án video: ghép prompt, Tạo nhanh, Dùng lại kịch bản', 
     const res = await api('POST', '/api/v1/studio/jobs', { projectId: p.id })
     expect(res.statusCode, res.body).toBe(202)
     const job = VideoJobDto.parse(res.json())
-    expect(job).toMatchObject({ projectId: p.id, prompt: withPrompt.prompt, aspect: '9:16', durationSec: 30, idea: BRIEF.idea, references: [{ assetId: img.id, url: img.url }] })
+    // Story 10.4: ảnh gửi Muse = ảnh sản phẩm của brief (không có bộ sản phẩm) + chân dung Lan, khác `brief.references`.
+    const portrait = lan.angles.front!
+    expect(job).toMatchObject({
+      projectId: p.id,
+      prompt: withPrompt.prompt,
+      aspect: '9:16',
+      durationSec: 30,
+      idea: BRIEF.idea,
+      references: [
+        { assetId: img.id, url: img.url },
+        { assetId: portrait.assetId, url: portrait.url },
+      ],
+    })
+    expect(withPrompt.prompt).toContain('Image 1 is the product «Serum B5» — keep it exactly as shown, including logo and text.')
+    expect(withPrompt.prompt).toContain('Image 2 is «Lan» — same face')
     expect(job.script!.scenes).toHaveLength(5)
     expect(job.brief!.description).toBe('Chai 30 ml, chiết xuất rau má')
     expect((await library())[0]!.projectId).toBe(p.id)
@@ -610,13 +668,163 @@ describe('Dự án video: ghép prompt, Tạo nhanh, Dùng lại kịch bản', 
       [0, 1.5, 'c1', ['c1']],
       [1.5, 10, '', []],
     ])
-    expect(p.approved).toEqual({ brief: false, story: false, script: false })
-    expect(p.stale).toEqual({ story: false, script: false, prompt: false })
+    expect(p.approved).toEqual({ brief: false, story: false, script: false, characters: false })
+    expect(p.stale).toEqual({ story: false, script: false, characters: false, prompt: false })
     expect(scriptIssues(p.brief, p.story, p.script!).blocking).toContain('Cảnh 1 ngắn hơn 4 giây — Muse tạo tối thiểu 4 giây')
     const [plain] = await handle.sql<{ id: string }[]>`
       insert into video_jobs (prompt, aspect, duration_sec) values (${PROMPT}, '9:16', 10) returning id`
     const bad = await api('POST', '/api/v1/studio/projects', { fromJobId: plain!.id })
     expect([bad.statusCode, pathOf(bad)]).toEqual([400, ['fromJobId']])
+  })
+})
+
+/* ---------- Bước 3 Nhân vật + ảnh gửi Muse (Story 10.4) ---------- */
+
+describe('Story 10.4: bước nhân vật, ảnh gửi Muse, bộ sản phẩm', () => {
+  const TWO_STORY = {
+    ...STORY_OUT,
+    cast: [...STORY_OUT.cast, { key: 'c2', name: 'Minh', role: 'bạn trai', look: 'Chàng trai 27 tuổi', voice: 'nam' }],
+  }
+  async function productSet(images: Record<string, string>, name = 'Serum B5 chai 30 ml') {
+    const res = await api('POST', '/api/v1/studio/product-sets', { name, images })
+    expect(res.statusCode, res.body).toBe(201)
+    return StudioProductSetDto.parse(res.json())
+  }
+
+  it('Duyệt nhân vật: chưa gắn → 400 characterLinks.<vai> "Gắn nhân vật cho «tên»"; id lạ → 400; link thừa bị bỏ; cast rỗng → duyệt ngay', async () => {
+    const p = await scriptApproved()
+    expect([p.approved.characters, p.stale.characters, p.characterLinks]).toEqual([false, false, {}])
+    const none = await call(p, '/approve', { step: 'characters' })
+    expect([none.statusCode, pathOf(none), messagesOf(none)]).toEqual([400, ['characterLinks', 'c1'], ['Gắn nhân vật cho «Lan»']])
+    const gone = await api('PATCH', P(p.id), { revision: p.revision, characterLinks: { c1: '0190a0a0-0000-7000-8000-000000000000' } })
+    expect([gone.statusCode, pathOf(gone)]).toEqual([400, ['characterLinks', 'c1']])
+    const lan = await readyCharacter()
+    const linked = await patch(p, { characterLinks: { c1: lan.id, c3: lan.id } })
+    expect(linked.characterLinks).toEqual({ c1: lan.id })
+    const ok = await project(await call(linked, '/approve', { step: 'characters' }))
+    expect([ok.approved.characters, ok.stale.characters]).toEqual([true, false])
+    expect(VideoProjectsResponse.parse((await api('GET', '/api/v1/studio/projects')).json()).projects[0]!.step).toBe('characters')
+    // Hai vai, chỉ gắn c1 → 400 path characterLinks.c2.
+    const two = await scriptApproved(TWO_STORY, { ...SCRIPT_OUT, scenes: SCRIPT_OUT.scenes.map((x) => ({ ...x })) })
+    const half = await call(await patch(two, { characterLinks: { c1: lan.id } }), '/approve', { step: 'characters' })
+    expect([half.statusCode, pathOf(half), messagesOf(half)]).toEqual([400, ['characterLinks', 'c2'], ['Gắn nhân vật cho «Minh»']])
+    // Cast rỗng ("Video không có người") → duyệt ngay.
+    const empty = await scriptApproved({ ...STORY_OUT, cast: [] }, { ...SCRIPT_OUT, scenes: SCRIPT_OUT.scenes.map((x) => ({ ...x, speaker: '', onScreen: [] })) }, { ...BRIEF, voice: 'voiceover' })
+    expect((await project(await call(empty, '/approve', { step: 'characters' }))).approved.characters).toBe(true)
+    // Nhân vật chưa có chân dung → 400.
+    const bare = StudioCharacterDto.parse((await api('POST', '/api/v1/studio/characters', { name: 'Trống', look: '' })).json())
+    const noFace = await call(await patch(await scriptApproved(), { characterLinks: { c1: bare.id } }), '/approve', { step: 'characters' })
+    expect(messagesOf(noFace)).toEqual(['Nhân vật của «Lan» chưa có chân dung chính'])
+  })
+
+  it('Sửa nhân vật ở thư viện sau khi duyệt → hết duyệt, prompt "đã đổi", Tạo nhanh khoá tới khi duyệt lại + Giữ nguyên prompt', async () => {
+    sidecar.loggedIn = true
+    const lan = await readyCharacter()
+    const p = await charactersApproved(await scriptApproved(), { c1: lan.id })
+    aiJson(SCENES_OUT(5, 1))
+    const withPrompt = await project(await call(p, '/prompt'))
+    expect(withPrompt.stale.prompt).toBe(false)
+    const edit = await api('PATCH', `/api/v1/studio/characters/${lan.id}`, { revision: lan.revision, look: 'Cô gái tóc ngắn, áo vàng' })
+    expect(edit.statusCode, edit.body).toBe(200)
+    const after = await project(await api('GET', P(p.id)))
+    expect([after.approved.characters, after.stale.prompt]).toEqual([false, true])
+    const blocked = await api('POST', '/api/v1/studio/jobs', { projectId: p.id })
+    expect([blocked.statusCode, pathOf(blocked)]).toEqual([400, ['projectId']])
+    const re = await project(await call(after, '/approve', { step: 'characters' }))
+    expect(re.stale.prompt).toBe(true)
+    expect((await api('POST', '/api/v1/studio/jobs', { projectId: p.id })).statusCode).toBe(400)
+    await call(re, '/keep', { step: 'prompt' })
+    expect((await api('POST', '/api/v1/studio/jobs', { projectId: p.id })).statusCode).toBe(202)
+  })
+
+  it('Xoá nhân vật đang dùng → 204, dự án giữ link nhưng hết duyệt, duyệt lại báo "đã bị xoá"; cốt truyện đổi → "đã đổi" → Giữ nguyên', async () => {
+    const lan = await readyCharacter()
+    const p = await charactersApproved(await scriptApproved(), { c1: lan.id })
+    const used = StudioCharacterDto.parse((await api('GET', `/api/v1/studio/characters/${lan.id}`)).json())
+    expect(used.usedBy).toBe(1)
+    expect((await api('DELETE', `/api/v1/studio/characters/${lan.id}`)).statusCode).toBe(204)
+    const after = await project(await api('GET', P(p.id)))
+    expect([after.characterLinks, after.approved.characters, after.museImages]).toEqual([{ c1: lan.id }, false, []])
+    const again = await call(after, '/approve', { step: 'characters' })
+    expect(messagesOf(again)).toEqual(['Nhân vật của «Lan» đã bị xoá — chọn lại'])
+    // Cốt truyện đổi + duyệt lại → bước nhân vật "đã đổi" → duyệt bị chặn tới khi Giữ nguyên.
+    const minh = await readyCharacter('Minh')
+    const relinked = await charactersApproved(after, { c1: minh.id })
+    const storyEdited = await patch(relinked, { story: { ...relinked.story!, title: 'Đổi tiêu đề' } })
+    const reStory = await project(await call(storyEdited, '/approve', { step: 'story' }))
+    expect(reStory.stale.characters).toBe(true)
+    const kept = await project(await call(reStory, '/keep', { step: 'script' }))
+    const reScript = await project(await call(kept, '/approve', { step: 'script' }))
+    const staleApprove = await call(reScript, '/approve', { step: 'characters' })
+    expect([staleApprove.statusCode, pathOf(staleApprove)]).toEqual([400, ['characterLinks']])
+    const keptChars = await project(await call(reScript, '/keep', { step: 'characters' }))
+    expect(keptChars.stale.characters).toBe(false)
+    expect((await project(await call(keptChars, '/approve', { step: 'characters' }))).approved.characters).toBe(true)
+  })
+
+  it('Ảnh Muse: bộ (mặt trước + cận nhãn) + Lan + 2 ảnh phong cách → [SP trước, Lan, SP cận nhãn, phong cách 1]; dòng ảnh trong prompt', async () => {
+    const [front, label, style1, style2] = [await upload(), await upload(), await upload(), await upload()]
+    const set = await productSet({ front: front.id, label: label.id })
+    const brief: VideoBriefInput = {
+      ...BRIEF,
+      productSetId: set.id,
+      references: [
+        { assetId: style1.id, role: 'style' },
+        { assetId: style2.id, role: 'style' },
+      ],
+    }
+    const lan = await readyCharacter()
+    const p = await charactersApproved(await scriptApproved(STORY_OUT, SCRIPT_OUT, brief), { c1: lan.id })
+    expect(p.museImages).toEqual([
+      { assetId: front.id, url: front.url, label: 'Sản phẩm — mặt trước' },
+      { assetId: lan.angles.front!.assetId, url: lan.angles.front!.url, label: 'Lan — chân dung' },
+      { assetId: label.id, url: label.url, label: 'Sản phẩm — cận nhãn' },
+      { assetId: style1.id, url: style1.url, label: 'Phong cách' },
+    ])
+    expect(StudioProductSetDto.parse((await api('GET', `/api/v1/studio/product-sets/${set.id}`)).json()).usedBy).toBe(1)
+    aiJson(SCENES_OUT(5, 1))
+    const prompt = (await project(await call(p, '/prompt'))).prompt!
+    expect(prompt).toContain('Image 1 is the product «Serum B5» (front) — keep it exactly as shown, including logo and text.')
+    expect(prompt).toContain('Image 2 is «Lan» — same face, hair and outfit in every shot.')
+    expect(prompt).toContain('Image 3 is the product «Serum B5» (label close-up) — keep it exactly as shown, including logo and text.')
+    expect(prompt).toContain('Image 4 is a style reference only.')
+    // Ảnh mất → bỏ qua, lấy ảnh kế (phong cách 2 vào chỗ trống).
+    await handle.sql`delete from media_assets where id = ${label.id}`
+    const after = await project(await api('GET', P(p.id)))
+    expect(after.museImages.map((m) => m.assetId)).toEqual([front.id, lan.angles.front!.assetId, style1.id, style2.id])
+    expect(after.stale.prompt).toBe(true)
+  })
+
+  it('Brief chọn bộ đã bị xoá → duyệt brief 400 path productSetId; brief 10.3 (không productSetId) vẫn đọc được, dấu không đổi', async () => {
+    const front = await upload()
+    const set = await productSet({ front: front.id })
+    const draft = await patch(await newProject(), { brief: { ...BRIEF, productSetId: set.id } })
+    expect((await api('DELETE', `/api/v1/studio/product-sets/${set.id}`)).statusCode).toBe(204)
+    const res = await call(draft, '/approve', { step: 'brief' })
+    expect([res.statusCode, pathOf(res)]).toEqual([400, ['productSetId']])
+    const old = await briefApproved()
+    await handle.sql`update video_projects set brief = brief - 'productSetId' where id = ${old.id}`
+    const read = await project(await api('GET', P(old.id)))
+    expect([read.brief.productSetId, read.approved.brief]).toEqual([null, true])
+  })
+
+  it('Cron dọn: ảnh brief dự án tải lên 10 ngày trước (chưa tạo video), ảnh nhân vật, ảnh bộ sản phẩm → giữ; ảnh lẻ → dọn', async () => {
+    const [ref, setFront, stray] = [await upload(), await upload(), await upload()]
+    await patch(await newProject(), { brief: { ...BRIEF, references: [{ assetId: ref.id, role: 'product' }] } })
+    await productSet({ front: setFront.id })
+    const lan = await readyCharacter()
+    const kept = await studioKeptImageIds(handle.db)
+    expect(new Set(kept)).toEqual(new Set([ref.id, setFront.id, lan.angles.front!.assetId]))
+    await handle.sql`update media_assets set created_at = now() - interval '10 days'`
+    const res = await gcOrphanMedia({ db: handle.db, media, keep: kept, log })
+    expect(res.deleted).toBe(1)
+    const left = (await handle.sql<{ id: string }[]>`select id from media_assets`).map((r) => r.id)
+    expect(new Set(left)).toEqual(new Set([ref.id, setFront.id, lan.angles.front!.assetId]))
+    expect(left).not.toContain(stray.id)
+    // jsonb hỏng không làm hỏng lượt dọn.
+    await handle.sql`update studio_characters set angles = '[1]'::jsonb, candidates = '{"a": 1}'::jsonb`
+    await handle.sql`update video_projects set brief = '{"references": "x"}'::jsonb`
+    expect(await studioKeptImageIds(handle.db)).toEqual([setFront.id])
   })
 })
 
@@ -847,12 +1055,12 @@ describe('Thư viện / xoá / cron', () => {
     sidecar.loggedIn = true
     const ref = await upload()
     const job = await created({ referenceAssetIds: [ref.id] })
-    expect(await studioReferenceImageIds(handle.db)).toEqual([ref.id])
+    expect(await studioKeptImageIds(handle.db)).toEqual([ref.id])
     await handle.sql`update media_assets set created_at = now() - interval '30 days'`
-    const keep = await studioReferenceImageIds(handle.db)
+    const keep = await studioKeptImageIds(handle.db)
     const res = await gcOrphanMedia({ db: handle.db, media, keep, log })
     expect(res.deleted).toBe(0)
     await runJob(job.id)
-    expect(await studioReferenceImageIds(handle.db)).toEqual([])
+    expect(await studioKeptImageIds(handle.db)).toEqual([])
   })
 })

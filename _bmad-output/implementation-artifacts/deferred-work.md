@@ -460,3 +460,19 @@
 - source_spec: `spec-10-3-du-an-video-cot-truyen-kich-ban.md`
   summary: Review lượt 1 (thấp) — lưu tự động không lưu nốt khi đóng tab (`pagehide` / `beforeunload`) → mất vài trăm ms gõ cuối; lưu lỗi (429 / mạng) không tự thử lại tới lần sửa kế. Màn dự án chưa `key={id}` (đổi `:id` không reset editor — UI hiện chưa đi đường này). Lỗi duyệt hiện dưới thẻ, có thể khuất màn hình.
   evidence: `web/src/lib/studio-project.ts` (hook editor); `web/src/screens/VideoProject.tsx`.
+- source_spec: `spec-10-4-thu-vien-nhan-vat-san-pham.md`
+  summary: Story 10.5 (Storyboard) cần ảnh tham khảo NHIỀU ảnh cho một ô ảnh AI (nhân vật + sản phẩm trong cùng khung đầu): `media_assets.reference_asset_id` chỉ giữ một ảnh và job `content.image.generate` chỉ gửi một ảnh vào Images API edits. Cần thêm cột / bảng nối ảnh tham khảo (giữ khỏi cron dọn như `reference_asset_id`) và cho `requestPromptImages` nhận danh sách.
+  evidence: `server/src/modules/content/images.ts` (`requestPromptImages`, `generateImageAsset`); `server/src/modules/content/media-gc.ts`.
+- source_spec: `spec-10-4-thu-vien-nhan-vat-san-pham.md`
+  summary: Thử thật thư viện trên trình duyệt (có khoá OpenAI): AI tạo 4 chân dung → chọn → Tạo cả 4 góc (5 ảnh có cùng một người không), ảnh người thật + xác nhận đồng ý, bộ ảnh sản phẩm 3 góc, bước 3 gắn nhân vật → bước 5 dải ảnh Muse → ghép prompt → Tạo nhanh; không tràn ở 1024px.
+  evidence: spec 10.4 mục Verification → Manual checks; `server/test/studio-library.test.ts`, `web/src/lib/studio-library.test.ts`.
+- source_spec: `spec-10-4-thu-vien-nhan-vat-san-pham.md`
+  summary: (thấp) "Tạo cả 4 góc" ghi từng góc một transaction (ô + job + góc) — có lượt ghi khác xen giữa thì trả 409 nhưng các góc đã ghi trước vẫn giữ (không mất tiền oan, chỉ là kết quả một phần). Màn nhân vật: góc phụ "Tải lên" chỉ mở khi nhân vật đã có xác nhận đồng ý (tick ở phần Chân dung chính).
+  evidence: `server/src/modules/studio/library.ts` `generateCharacterAngles`; `web/src/screens/StudioCharacter.tsx` `AngleCell`.
+- source_spec: `spec-10-4-thu-vien-nhan-vat-san-pham.md`
+  summary: Review lượt 1 (thấp) — (1) `usedBy` / cảnh báo xoá đếm cả link của vai đã bị bỏ khỏi cốt truyện (link chỉ được dọn khi PATCH link hoặc duyệt) → nên dọn link khi story đổi; (2) PATCH chặn mọi ảnh AI ở góc phụ, kể cả ảnh route `angles` đã tạo cho chính nhân vật (gắn lại sau "Bỏ") — chặt hơn spec; (3) "Tạo nhân vật từ vai này": tạo xong mà gắn lỗi / bị bỏ qua (đang có thao tác khác) → nhân vật mồ côi, không chuyển màn; (4) cron dọn ảnh không kiểm lại `keep` trong lệnh xoá, ảnh studio không có khoá ngoại làm lưới an toàn — khe rất hẹp, có từ trước.
+  evidence: `server/src/modules/studio/library.ts` (`characterUsage`, `checkAngleImage`); `web/src/screens/VideoProject.tsx` (`createFromRole`); `server/src/modules/content/media-gc.ts`.
+- source_spec: `spec-10-4-thu-vien-nhan-vat-san-pham.md`
+  summary: Bản dev không có Cloudinary / khoá OpenAI → chưa thử thật: tải ảnh người thật + xác nhận đồng ý, AI tạo 4 chân dung, tạo 4 góc, bộ ảnh sản phẩm, gắn nhân vật đã có ảnh rồi duyệt bước 3, dải "Ảnh gửi Muse", ghép prompt, Tạo nhanh. Thử trên VPS theo mục Manual checks.
+  evidence: spec 10.4 mục Verification.
+

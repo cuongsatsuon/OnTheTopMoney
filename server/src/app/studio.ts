@@ -5,17 +5,30 @@
 // - Dự án video (Story 10.3): `GET /studio/projects` → `{projects}` · `POST /studio/projects` → 201 `VideoProjectDto` ·
 //   `GET|PATCH|DELETE /studio/projects/:id` · `POST /studio/projects/:id/{approve|keep|restore}` → DTO ·
 //   `POST /studio/projects/:id/{story|script|prompt}` (AI, cần `events`) → DTO.
+// - Thư viện (Story 10.4): `GET|POST /studio/characters` · `GET|PATCH|DELETE /studio/characters/:id` ·
+//   `POST /studio/characters/:id/{portraits|angles}` (AI tạo ảnh — cần `jobs` + `cipher` như `/media-assets/generate`) ·
+//   `GET|POST /studio/product-sets` · `GET|PATCH|DELETE /studio/product-sets/:id`.
 // - `GET /api/v1/studio/jobs` → `{jobs}` · `POST /api/v1/studio/jobs` (tự viết prompt / Tạo lại, hoặc `{projectId}`) → 202
 //   `VideoJobDto` (cần `jobs`) · `DELETE /api/v1/studio/jobs/:id` → 204.
-// Không log email / OTP / brief / cốt truyện / kịch bản / góp ý / prompt (body không vào log request).
+// Không log email / OTP / brief / cốt truyện / kịch bản / góp ý / prompt / mô tả nhân vật (body không vào log request).
 import {
   ApproveVideoProjectRequest,
+  CreateStudioCharacterRequest,
+  CreateStudioProductSetRequest,
   CreateVideoProjectRequest,
+  GenerateAnglesRequest,
   KeepVideoProjectRequest,
   MuseConfirmRequest,
   MuseLoginRequest,
+  PatchStudioCharacterRequest,
+  PatchStudioProductSetRequest,
   PatchVideoProjectRequest,
   RestoreVersionRequest,
+  RevisionRequest,
+  StudioCharacterDto,
+  StudioCharactersResponse,
+  StudioProductSetDto,
+  StudioProductSetsResponse,
   StudioStatusResponse,
   VideoAiRequest,
   VideoJobDto,
@@ -31,20 +44,33 @@ import type { VideoStudioClient } from '../adapters/video-studio/index.ts'
 import type { Db } from '../platform/db/index.ts'
 import type { JobSender } from '../platform/jobs/index.ts'
 import type { Logger } from '../platform/log/index.ts'
+import type { RequestImagesDeps } from '../modules/content/index.ts'
 import {
   approveVideoProject,
   confirmMuseLogin,
   createProjectVideoJob,
+  createStudioCharacter,
+  createStudioProductSet,
   createVideoJob,
   createVideoProject,
+  deleteStudioCharacter,
+  deleteStudioProductSet,
   deleteVideoJob,
   deleteVideoProject,
+  generateCharacterAngles,
+  generateCharacterPortraits,
+  getStudioCharacter,
+  getStudioProductSet,
   getStudioStatus,
   getVideoProject,
   keepVideoProject,
+  listStudioCharacters,
+  listStudioProductSets,
   listVideoJobs,
   listVideoProjects,
   logoutMuse,
+  patchStudioCharacter,
+  patchStudioProductSet,
   patchVideoProject,
   restoreVideoProjectVersion,
   startMuseLogin,
@@ -63,6 +89,8 @@ export interface StudioRouteDeps {
   jobs?: JobSender | undefined
   /** Có (cần `events`) thì mới đăng ký `POST /studio/projects/:id/{story|script|prompt}`. */
   ai?: ProjectAiDeps | undefined
+  /** Story 10.4: có thì mới đăng ký `POST /studio/characters/:id/{portraits|angles}` (enqueue `content.image.generate`). */
+  images?: Pick<RequestImagesDeps, 'jobs' | 'cipher'> | undefined
   log?: Logger | undefined
   now?: (() => Date) | undefined
 }
@@ -141,6 +169,74 @@ export function registerStudio(app: FastifyInstance, deps: StudioRouteDeps): voi
   app.delete('/api/v1/studio/projects/:id', async (req, reply) => {
     const { id } = IdParams.parse(req.params)
     await deleteVideoProject(deps.db, id)
+    return reply.code(204).send()
+  })
+
+  /* ---------- Thư viện nhân vật + bộ ảnh sản phẩm (Story 10.4) ---------- */
+
+  app.get('/api/v1/studio/characters', async (): Promise<StudioCharactersResponse> =>
+    StudioCharactersResponse.parse({ characters: await listStudioCharacters(deps.db, now()) }),
+  )
+
+  app.post('/api/v1/studio/characters', async (req, reply) => {
+    const input = CreateStudioCharacterRequest.parse(req.body ?? {})
+    return reply.code(201).send(StudioCharacterDto.parse(await createStudioCharacter(projectDeps, input)))
+  })
+
+  app.get('/api/v1/studio/characters/:id', async (req): Promise<StudioCharacterDto> => {
+    const { id } = IdParams.parse(req.params)
+    return StudioCharacterDto.parse(await getStudioCharacter(deps.db, id, now()))
+  })
+
+  app.patch('/api/v1/studio/characters/:id', async (req): Promise<StudioCharacterDto> => {
+    const { id } = IdParams.parse(req.params)
+    const input = PatchStudioCharacterRequest.parse(req.body ?? {})
+    return StudioCharacterDto.parse(await patchStudioCharacter(projectDeps, id, input))
+  })
+
+  app.delete('/api/v1/studio/characters/:id', async (req, reply) => {
+    const { id } = IdParams.parse(req.params)
+    await deleteStudioCharacter(deps.db, id)
+    return reply.code(204).send()
+  })
+
+  if (deps.images) {
+    const imageDeps: RequestImagesDeps = { db: deps.db, cipher: deps.images.cipher, media: deps.media, jobs: deps.images.jobs, now }
+    app.post('/api/v1/studio/characters/:id/portraits', async (req): Promise<StudioCharacterDto> => {
+      const { id } = IdParams.parse(req.params)
+      const { revision } = RevisionRequest.parse(req.body ?? {})
+      return StudioCharacterDto.parse(await generateCharacterPortraits(imageDeps, id, revision))
+    })
+    app.post('/api/v1/studio/characters/:id/angles', async (req): Promise<StudioCharacterDto> => {
+      const { id } = IdParams.parse(req.params)
+      const input = GenerateAnglesRequest.parse(req.body ?? {})
+      return StudioCharacterDto.parse(await generateCharacterAngles(imageDeps, id, input))
+    })
+  }
+
+  app.get('/api/v1/studio/product-sets', async (): Promise<StudioProductSetsResponse> =>
+    StudioProductSetsResponse.parse({ productSets: await listStudioProductSets(deps.db, now()) }),
+  )
+
+  app.post('/api/v1/studio/product-sets', async (req, reply) => {
+    const input = CreateStudioProductSetRequest.parse(req.body ?? {})
+    return reply.code(201).send(StudioProductSetDto.parse(await createStudioProductSet(projectDeps, input)))
+  })
+
+  app.get('/api/v1/studio/product-sets/:id', async (req): Promise<StudioProductSetDto> => {
+    const { id } = IdParams.parse(req.params)
+    return StudioProductSetDto.parse(await getStudioProductSet(deps.db, id, now()))
+  })
+
+  app.patch('/api/v1/studio/product-sets/:id', async (req): Promise<StudioProductSetDto> => {
+    const { id } = IdParams.parse(req.params)
+    const input = PatchStudioProductSetRequest.parse(req.body ?? {})
+    return StudioProductSetDto.parse(await patchStudioProductSet(projectDeps, id, input))
+  })
+
+  app.delete('/api/v1/studio/product-sets/:id', async (req, reply) => {
+    const { id } = IdParams.parse(req.params)
+    await deleteStudioProductSet(deps.db, id)
     return reply.code(204).send()
   })
 

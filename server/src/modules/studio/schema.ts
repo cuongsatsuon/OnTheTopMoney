@@ -1,7 +1,7 @@
 // Bảng của module `studio` (Story 10.1, AD-1, AD-25): `video_jobs` — mỗi dòng một lượt "Tạo video" ở Xưởng video.
 // - Khu riêng, KHÔNG nối vào bài đăng / chiến dịch: không FK tới `posts`, `pages`.
 // - `reference_asset_ids`: id ảnh tải lên (`media_assets` của `content`) làm ảnh tham khảo — jsonb, không FK (ảnh có thể bị
-//   xoá theo yêu cầu; job đang chờ / đang tạo giữ ảnh khỏi `content.media_gc` qua `studioReferenceImageIds`).
+//   xoá theo yêu cầu; job đang chờ / đang tạo giữ ảnh khỏi `content.media_gc` qua `studioKeptImageIds`).
 // - `videos`: video đã lưu Cloudinary (`resource_type: video`) — `{publicId, url, bytes, format}[]`, có đúng khi `done`.
 // - `error_code` có đúng khi `failed` (`VideoJobErrorCode`).
 // - Story 10.2: `brief` / `script` — brief + kịch bản của trình hướng dẫn (jsonb, `VideoBrief` / `VideoScript`) để "Tạo lại" /
@@ -9,6 +9,11 @@
 // - Story 10.3: `video_projects` — mỗi video là một dự án lưu trên server (brief nháp, cốt truyện, kịch bản, prompt, dấu
 //   duyệt từng bước, lịch sử phiên bản). Dự án sinh nhiều job (`video_jobs.project_id`, xoá dự án → null; job vẫn chụp lại
 //   brief / kịch bản lúc tạo để "Tạo lại" không phụ thuộc dự án đã sửa). jsonb đọc lại luôn qua schema (dòng hỏng → mặc định).
+// - Story 10.4: thư viện dùng lại cho mọi video — `studio_characters` (tên, mô tả nhận dạng cố định, giọng, xác nhận đồng ý
+//   ảnh thật, 5 góc ảnh + phương án chân dung) và `studio_product_sets` (bộ ảnh sản phẩm thật). Ảnh là id `media_assets`
+//   trong jsonb, KHÔNG FK (như `reference_asset_ids`): ảnh có thể bị xoá theo yêu cầu riêng tư — DTO đọc ảnh mất thành
+//   `failed`; cron `content.media_gc` giữ ảnh qua `studioKeptImageIds`. `video_projects` thêm `character_links` (vai →
+//   nhân vật) và `characters_based_on` (dấu cốt truyện lúc gắn vai); `approvals` dùng thêm khoá `characters`.
 import { VIDEO_ASPECTS, VIDEO_DURATIONS, VIDEO_JOB_STATUSES } from '@ottm/shared'
 import { sql } from 'drizzle-orm'
 import { boolean, check, index, integer, jsonb, pgTable, text, timestamp, uuid } from 'drizzle-orm/pg-core'
@@ -28,6 +33,8 @@ export interface StoredApprovals {
   brief?: string
   story?: string
   script?: string
+  /** Story 10.4. */
+  characters?: string
 }
 
 export const videoProjects = pgTable(
@@ -49,6 +56,10 @@ export const videoProjects = pgTable(
     /** Dấu kịch bản (`{brief, story, script}`) lúc ghép prompt. */
     promptBasedOn: text('prompt_based_on'),
     promptManual: boolean('prompt_manual').notNull().default(false),
+    /** Story 10.4: vai → nhân vật thư viện (`VideoCharacterLinks`) — `unknown` vì đọc lại phải qua schema. */
+    characterLinks: jsonb('character_links').$type<unknown>().notNull().default(sql`'{}'::jsonb`),
+    /** Story 10.4: dấu cốt truyện lúc gắn vai / Giữ nguyên / duyệt lần đầu (lệch = "Bước trước đã đổi"). */
+    charactersBasedOn: text('characters_based_on'),
     approvals: jsonb('approvals').$type<StoredApprovals>().notNull().default(sql`'{}'::jsonb`),
     /** Lịch sử cốt truyện / kịch bản (`VideoStoryVersion[]` / `VideoScriptVersion[]`, mới nhất trước, ≤ 10). */
     storyVersions: jsonb('story_versions').$type<unknown[]>().notNull().default(sql`'[]'::jsonb`),
@@ -105,3 +116,43 @@ export const videoJobs = pgTable(
 )
 
 export type VideoJobRow = typeof videoJobs.$inferSelect
+
+/** Story 10.4: nhân vật thư viện. `angles` = góc → id ảnh; `candidates` = phương án chân dung AI, mới nhất trước (≤ 8). */
+export const studioCharacters = pgTable(
+  'studio_characters',
+  {
+    id: uuid('id').primaryKey().default(sql`uuidv7()`),
+    name: text('name').notNull(),
+    /** Mô tả nhận dạng cố định (tiếng Việt). */
+    look: text('look').notNull(),
+    voice: text('voice').notNull().default(''),
+    /** Lúc chủ shop xác nhận có đồng ý của người trong ảnh thật; null = chưa (không gắn được ảnh tải lên). */
+    consentAt: timestamp('consent_at', { withTimezone: true, precision: 3 }),
+    /** `Partial<Record<VideoCharacterAngle, assetId>>` — `unknown` vì đọc lại phải qua kiểm (dòng hỏng → bỏ phần hỏng). */
+    angles: jsonb('angles').$type<unknown>().notNull().default(sql`'{}'::jsonb`),
+    candidates: jsonb('candidates').$type<unknown>().notNull().default(sql`'[]'::jsonb`),
+    revision: integer('revision').notNull().default(0),
+    createdAt: timestamp('created_at', { withTimezone: true, precision: 3 }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true, precision: 3 }).notNull().defaultNow(),
+  },
+  (t) => [index('studio_characters_updated_at_idx').on(t.updatedAt)],
+)
+
+export type StudioCharacterRow = typeof studioCharacters.$inferSelect
+
+/** Story 10.4: bộ ảnh sản phẩm thật. `images` = góc → id ảnh tải lên (phải có `front`). */
+export const studioProductSets = pgTable(
+  'studio_product_sets',
+  {
+    id: uuid('id').primaryKey().default(sql`uuidv7()`),
+    name: text('name').notNull(),
+    /** `Partial<Record<VideoProductAngle, assetId>>`. */
+    images: jsonb('images').$type<unknown>().notNull(),
+    revision: integer('revision').notNull().default(0),
+    createdAt: timestamp('created_at', { withTimezone: true, precision: 3 }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true, precision: 3 }).notNull().defaultNow(),
+  },
+  (t) => [index('studio_product_sets_updated_at_idx').on(t.updatedAt)],
+)
+
+export type StudioProductSetRow = typeof studioProductSets.$inferSelect

@@ -5,7 +5,7 @@
 // - Consumer sự kiện (AD-3): queue khai báo `subscribes` — `ensureQueues` đồng bộ subscription pg-boss.
 // - Job hết retry phát `job.failed`; `critical: true` → thông báo `system_error` cho chủ shop.
 // - Job đã xong / lỗi / huỷ bị pg-boss xoá sau `RETENTION.jobDays` (Story 9.3, AD-22) — `ensureQueues` đặt cho mọi queue.
-import { isEventName, type EventName } from '@ottm/shared'
+import { isEventName, type EventName, type ImageSize } from '@ottm/shared'
 import type { Db as BossDb, PgBoss, SendOptions } from 'pg-boss'
 import type { EventEnvelope } from '../events/index.ts'
 
@@ -68,8 +68,11 @@ export interface QueuePayloads {
   'inbox.contact_summary': { contactId: string }
   /** Story 5.2: trích văn bản một file kho kiến thức — xử lý theo file (mọi mục `processing` trỏ cùng file). */
   'profiles.knowledge.extract': { knowledgeItemId: string; filePublicId: string }
-  /** Story 6.3: sinh một ô ảnh AI (`media_assets` đang `pending`). Story 7.4: `autoApprove` = slot "Tự đăng" duyệt luôn khi ảnh xong. */
-  'content.image.generate': { mediaAssetId: string; autoApprove?: boolean }
+  /**
+   * Story 6.3: sinh một ô ảnh AI (`media_assets` đang `pending`). Story 7.4: `autoApprove` = slot "Tự đăng" duyệt luôn khi
+   * ảnh xong. Story 10.4: `size` = cỡ ảnh cố định (ảnh nhân vật Xưởng video); không có → theo Cài đặt.
+   */
+  'content.image.generate': { mediaAssetId: string; autoApprove?: boolean; size?: ImageSize }
   'content.media_gc': Record<string, never>
   /** Story 6.4: đăng một target đúng phiên bản lịch (lệch → job bỏ qua im lặng). */
   'publish.target': { targetId: string; scheduleVersion: number }

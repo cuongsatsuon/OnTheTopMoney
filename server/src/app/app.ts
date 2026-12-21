@@ -212,12 +212,13 @@ export function buildApp({ sql, db, logger, http = {}, loginLimiter, health, eve
     if (jobs) registerMediaGenerate(app, { db, cipher: aiDeps.cipher, media: mediaStores, jobs, ...(clock ? { now: clock } : {}) })
   }
   // Xưởng video (Story 10.1 / 10.2 / 10.3): AI viết cốt truyện / kịch bản / ghép prompt của dự án cần `events` (gateway AI);
-  // tạo video cần `jobs`.
+  // tạo video cần `jobs`. Story 10.4: AI tạo ảnh nhân vật thư viện cần `jobs` (enqueue `content.image.generate`) + `cipher`.
   registerStudio(app, {
     db,
     studio: studio ?? createVideoStudioClient({}),
     media: mediaStores,
     jobs,
+    images: jobs ? { jobs, cipher: ai?.cipher ?? null } : undefined,
     ai: events
       ? { db, events, cipher: ai?.cipher ?? null, ...(ai?.openai ? { openai: ai.openai } : {}), log: logger.child({ component: 'ai' }), ...(clock ? { now: clock } : {}) }
       : undefined,

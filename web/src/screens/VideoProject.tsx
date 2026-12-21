@@ -7,6 +7,10 @@
 //   phiên bản) → "Duyệt cốt truyện & viết kịch bản"; kịch bản (mở đầu, bảng cảnh có người nói / trong cảnh / âm tiết từng
 //   cảnh, lỗi chặn + cảnh báo, "Đổi số thành chữ", góp ý, phiên bản) → "Duyệt kịch bản". Bước 5 Video: ghép prompt, sửa
 //   tay, "Tạo nhanh 1 lần", video của dự án. Bước trước đã đổi → băng vàng "Viết lại" / "Giữ nguyên".
+// - Story 10.4: bước 1 chọn "Bộ ảnh sản phẩm" (thư viện, tạo mới ngay tại chỗ), ảnh tham khảo khác chỉ còn sản phẩm /
+//   phong cách. Bước 3 "Nhân vật": mỗi vai một thẻ (vai bên trái, nhân vật đã gắn bên phải: chân dung + 4 góc), "Chọn từ
+//   thư viện" / "Tạo nhân vật từ vai này" (mở màn nhân vật kèm `?du-an=`), cảnh báo thiếu góc / mô tả khác vai, "Duyệt
+//   nhân vật". Bước 5 hiện dải "Ảnh gửi Muse" (thứ tự Image 1…N).
 import {
   AlertTriangle,
   ArrowLeft,
@@ -21,6 +25,7 @@ import {
   Sparkles,
   Square,
   Trash2,
+  UserRound,
   X,
 } from 'lucide-react'
 import { useEffect, useRef, useState, type ChangeEvent, type ReactNode } from 'react'
@@ -55,6 +60,12 @@ import {
   scriptSyllables,
   speechBudget,
   spellScriptNumbers,
+  VIDEO_CHARACTER_ANGLE_LABEL,
+  VIDEO_PRODUCT_ANGLE_LABEL,
+  VIDEO_PRODUCT_ANGLES,
+  type StudioCharacterDto,
+  type VideoCastKey,
+  type VideoCastMemberDraft,
   type VideoDuration,
   type VideoFormat,
   type VideoProjectDto,
@@ -67,6 +78,7 @@ import {
 import { AiLockHint } from '../components/AiLockHint'
 import { Content } from '../components/AppShell'
 import { ScreenSkeleton } from '../components/Skeleton'
+import { CharacterPickerDialog, CharacterThumbs, ProductSetDialog, StudioImageTile } from '../components/StudioLibraryParts'
 import { JobCard } from '../components/VideoJobCard'
 import { Button, Card, CardHeader, Chip, EmptyState, Field, Input, PageHeader, Segmented, Select, Switch, Textarea, cn } from '../components/ui'
 import { isApiError } from '../lib/api'
@@ -76,6 +88,7 @@ import {
   ASPECT_OPTIONS,
   DURATION_OPTIONS,
   FORMAT_OPTIONS,
+  PROJECT_ROLE_OPTIONS,
   ROLE_OPTIONS,
   VOICE_OPTIONS,
   canAddReference,
@@ -116,9 +129,20 @@ import {
   updateCast,
   updateScene,
   useProjectEditor,
+  withLink,
   type ProjectTab,
   type StepMark,
 } from '../lib/studio-project'
+import {
+  LIBRARY_PATH,
+  characterFromRole,
+  characterPath,
+  lookDiffers,
+  missingAngles,
+  useCreateCharacter,
+  useStudioCharacters,
+  useStudioProductSets,
+} from '../lib/studio-library'
 
 type Editor = ReturnType<typeof useProjectEditor>
 
@@ -168,7 +192,8 @@ export default function VideoProject() {
       <StepBar project={project} marks={marks} current={current} onPick={setTab} />
       <div className="mt-6 flex min-w-0 flex-col gap-6">
         {current === 'brief' && <BriefTab editor={editor} project={project} onNext={() => setTab('script')} />}
-        {current === 'script' && <ScriptTab editor={editor} project={project} onNext={() => setTab('video')} />}
+        {current === 'script' && <ScriptTab editor={editor} project={project} onNext={() => setTab('characters')} />}
+        {current === 'characters' && <CharactersTab editor={editor} project={project} onNext={() => setTab('video')} />}
         {current === 'video' && <VideoTab editor={editor} project={project} />}
       </div>
     </Content>
@@ -507,7 +532,8 @@ function BriefTab({ editor, project, onNext }: { editor: Editor; project: VideoP
               <Segmented options={DURATION_OPTIONS} value={`${brief.durationSec}`} onChange={(d) => set({ durationSec: Number(d) as VideoDuration })} />
             </Field>
           </div>
-          <Field label={`Ảnh tham khảo (tối đa ${VIDEO_REFERENCE_MAX})`} hint="Nên dùng ảnh thật của sản phẩm: trước, bên, cận nhãn; tối đa 1 ảnh nhân vật">
+          <ProductSetPicker editor={editor} />
+          <Field label={`Ảnh tham khảo khác (tối đa ${VIDEO_REFERENCE_MAX})`} hint="Ảnh sản phẩm thêm hoặc ảnh phong cách. Nhân vật chọn ở bước 3 từ thư viện.">
             <div className="flex flex-wrap items-start gap-3">
               {brief.references.map((r, i) => {
                 const url = uploaded[r.assetId] ?? urls.get(r.assetId) ?? null
@@ -531,11 +557,12 @@ function BriefTab({ editor, project, onNext }: { editor: Editor; project: VideoP
                     </div>
                     <Select
                       aria-label={`Vai trò ảnh ${i + 1}`}
-                      options={ROLE_OPTIONS}
+                      options={r.role === 'character' ? ROLE_OPTIONS : PROJECT_ROLE_OPTIONS}
                       value={r.role}
                       className="h-8 px-2 text-xs"
                       onChange={(e) => editor.update('brief', (b) => setBriefRefRole(b, i, e.target.value as VideoReferenceRole))}
                     />
+                    {r.role === 'character' && <span className="text-[11px] leading-tight text-amber-700">Dùng thư viện nhân vật ở bước 3</span>}
                   </div>
                 )
               })}
@@ -559,6 +586,50 @@ function BriefTab({ editor, project, onNext }: { editor: Editor; project: VideoP
         </div>
       </div>
     </Card>
+  )
+}
+
+/** Story 10.4: "Bộ ảnh sản phẩm" của brief (thư viện) — chọn bộ có sẵn hoặc tạo bộ mới (tự chọn). */
+function ProductSetPicker({ editor }: { editor: Editor }) {
+  const sets = useStudioProductSets()
+  const [creating, setCreating] = useState(false)
+  const selected = editor.edit!.brief.productSetId
+  const list = sets.data?.productSets ?? []
+  const chosen = list.find((s) => s.id === selected) ?? null
+  const choose = (productSetId: string | null) => editor.update('brief', (b) => ({ ...b, productSetId }))
+  const options = [{ value: '', label: '— Không dùng bộ ảnh —' }, ...list.map((s) => ({ value: s.id, label: s.name }))]
+  return (
+    <Field label="Bộ ảnh sản phẩm" hint="Ảnh chụp thật (mặt trước, mặt bên, cận nhãn) — Muse giữ đúng nhãn và logo. Gửi trước mọi ảnh khác.">
+      <div className="flex flex-col gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <Select
+            aria-label="Bộ ảnh sản phẩm"
+            options={options}
+            value={chosen ? chosen.id : ''}
+            className="w-auto min-w-0 max-w-full sm:min-w-[260px]"
+            onChange={(e) => choose(e.target.value || null)}
+          />
+          <Button icon={<Plus size={14} />} onClick={() => setCreating(true)}>
+            Bộ ảnh mới
+          </Button>
+          <Link to={LIBRARY_PATH} className="text-sm text-primary hover:underline">
+            Quản lý thư viện
+          </Link>
+        </div>
+        {selected && !chosen && sets.isSuccess && <p className="text-sm text-danger">Bộ ảnh sản phẩm đã bị xoá — chọn bộ khác hoặc bỏ chọn.</p>}
+        {chosen && (
+          <div className="flex flex-wrap gap-2">
+            {VIDEO_PRODUCT_ANGLES.map((a) => (
+              <div key={a} className="flex flex-col gap-1">
+                <StudioImageTile image={chosen.images[a]} label={VIDEO_PRODUCT_ANGLE_LABEL[a]} className="h-16 w-16" empty="—" />
+                <span className="text-[11px] text-muted-foreground">{VIDEO_PRODUCT_ANGLE_LABEL[a]}</span>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+      <ProductSetDialog open={creating} editing={null} onClose={() => setCreating(false)} onSaved={(set) => choose(set.id)} />
+    </Field>
   )
 }
 
@@ -955,6 +1026,192 @@ function ScriptEditor({
   )
 }
 
+/* ---------- Bước 3: Nhân vật (Story 10.4) ---------- */
+
+function CharactersTab({ editor, project, onNext }: { editor: Editor; project: VideoProjectDto; onNext: () => void }) {
+  const characters = useStudioCharacters()
+  const cast = project.story?.cast ?? []
+  const byId = new Map((characters.data?.characters ?? []).map((c) => [c.id, c]))
+  const approve = async () => {
+    if (await editor.approve('characters')) onNext()
+  }
+  return (
+    <Card>
+      <CardHeader
+        title="3 · Nhân vật"
+        subtitle="Gắn mỗi vai với một nhân vật trong thư viện — cùng gương mặt ở mọi cảnh và mọi video"
+        action={project.approved.characters ? <Chip tone="success">Đã duyệt</Chip> : null}
+      />
+      <div className="flex flex-col gap-4 p-4 pt-0">
+        {project.stale.characters && (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-900">
+            <span className="inline-flex items-center gap-2">
+              <AlertTriangle size={14} /> Bước trước đã đổi — cốt truyện đã đổi sau khi gắn nhân vật. Kiểm tra lại từng vai rồi Giữ nguyên.
+            </span>
+            <Button size="sm" disabled={editor.busy !== null} onClick={() => void editor.keep('characters')}>
+              Giữ nguyên
+            </Button>
+          </div>
+        )}
+        {cast.length === 0 ? (
+          <p className="rounded-md bg-slate-50 px-3 py-3 text-sm text-muted-foreground">Video không có người — bấm Duyệt để đi tiếp.</p>
+        ) : (
+          <ul className="flex flex-col gap-3">
+            {cast.map((member, i) => {
+              const linked = project.characterLinks[member.key]
+              return (
+                <RoleCard
+                  key={member.key}
+                  editor={editor}
+                  project={project}
+                  member={member}
+                  index={i}
+                  character={linked ? (byId.get(linked) ?? null) : null}
+                  loading={characters.isLoading}
+                />
+              )
+            })}
+          </ul>
+        )}
+        <ActionErrors editor={editor} />
+        <div className="flex flex-wrap items-center justify-end gap-3 border-t border-border pt-4">
+          <Button variant="primary" icon={<Check size={14} />} disabled={editor.busy !== null || project.stale.characters} onClick={() => void approve()}>
+            Duyệt nhân vật
+          </Button>
+        </div>
+      </div>
+    </Card>
+  )
+}
+
+function RoleCard({
+  editor,
+  project,
+  member,
+  index,
+  character,
+  loading,
+}: {
+  editor: Editor
+  project: VideoProjectDto
+  member: VideoCastMemberDraft & { key: VideoCastKey }
+  index: number
+  character: StudioCharacterDto | null
+  loading: boolean
+}) {
+  const navigate = useNavigate()
+  const create = useCreateCharacter()
+  const [picking, setPicking] = useState(false)
+  const linkedId = project.characterLinks[member.key] ?? null
+  const name = member.name.trim() || `Vai ${index + 1}`
+  const busy = editor.busy !== null || create.isPending
+  const link = (characterId: string | null) => editor.link(withLink(project.characterLinks, member.key, characterId))
+
+  const createFromRole = () =>
+    create.mutate(characterFromRole(member, name), {
+      onSuccess: async (c) => {
+        if (await link(c.id)) navigate(characterPath(c.id, project.id))
+      },
+    })
+
+  const missing = character ? missingAngles(character) : []
+  return (
+    <li className="grid grid-cols-1 gap-4 rounded-md border border-border p-3 md:grid-cols-[minmax(0,1fr)_minmax(0,1.2fr)]">
+      <div className="flex min-w-0 flex-col gap-1">
+        <span className="font-medium">
+          {name}
+          {member.role.trim() && <span className="font-normal text-muted-foreground"> · {member.role}</span>}
+        </span>
+        {member.look.trim() && <span className="text-sm text-muted-foreground">Mô tả vai: {member.look}</span>}
+        {member.voice.trim() && <span className="text-sm text-muted-foreground">Giọng: {member.voice}</span>}
+      </div>
+      <div className="flex min-w-0 flex-col gap-2">
+        {linkedId && character ? (
+          <>
+            <div className="flex flex-wrap items-start gap-3">
+              <CharacterThumbs character={character} size="sm" />
+              <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+                <span className="truncate text-sm font-medium">{character.name || 'Chưa đặt tên'}</span>
+                <span className="line-clamp-2 text-xs text-muted-foreground">{character.look || 'Chưa có mô tả nhận dạng'}</span>
+              </div>
+            </div>
+            {!character.ready && <p className="text-xs text-danger">Nhân vật chưa có chân dung chính — mở nhân vật để chọn.</p>}
+            {character.ready && missing.length > 0 && (
+              <p className="text-xs text-amber-700">
+                Thiếu góc: {missing.map((a) => VIDEO_CHARACTER_ANGLE_LABEL[a]).join(', ')} — nên tạo đủ để Muse giữ nhân vật khi đổi góc máy.
+              </p>
+            )}
+            {lookDiffers(member.look, character.look) && <p className="text-xs text-amber-700">Mô tả nhân vật khác mô tả vai — Prompt sẽ dùng mô tả của nhân vật.</p>}
+          </>
+        ) : linkedId && !loading ? (
+          <p className="text-sm text-danger">Nhân vật đã bị xoá — chọn nhân vật khác.</p>
+        ) : linkedId ? (
+          <p className="text-sm text-muted-foreground">Đang tải…</p>
+        ) : (
+          <p className="inline-flex items-center gap-2 text-sm text-muted-foreground">
+            <UserRound size={14} /> Chưa gắn nhân vật
+          </p>
+        )}
+        <div className="flex flex-wrap gap-2">
+          <Button size="sm" disabled={busy} onClick={() => setPicking(true)}>
+            {linkedId ? 'Đổi nhân vật' : 'Chọn từ thư viện'}
+          </Button>
+          {!linkedId && (
+            <Button size="sm" variant="secondary" icon={<Plus size={13} />} disabled={busy} onClick={createFromRole}>
+              {create.isPending ? 'Đang tạo…' : 'Tạo nhân vật từ vai này'}
+            </Button>
+          )}
+          {linkedId && character && (
+            <Button size="sm" variant="ghost" onClick={() => navigate(characterPath(linkedId, project.id))}>
+              Mở nhân vật
+            </Button>
+          )}
+          {linkedId && (
+            <Button size="sm" variant="ghost" icon={<X size={13} />} disabled={busy} onClick={() => void link(null)}>
+              Bỏ gắn
+            </Button>
+          )}
+        </div>
+        {create.error ? <p className="text-xs text-danger">{composerErrorMessage(create.error)}</p> : null}
+      </div>
+      <CharacterPickerDialog
+        open={picking}
+        current={linkedId}
+        onClose={() => setPicking(false)}
+        onPick={(c) => {
+          setPicking(false)
+          void link(c.id)
+        }}
+      />
+    </li>
+  )
+}
+
+/** Story 10.4: dải "Ảnh gửi Muse" — đúng thứ tự Image 1…N của prompt. */
+function MuseImagesStrip({ project }: { project: VideoProjectDto }) {
+  if (!project.museImages.length) return <p className="text-xs text-muted-foreground">Không gửi kèm ảnh nào — Muse tự dựng hình theo prompt.</p>
+  return (
+    <div className="flex flex-col gap-2">
+      <span className="text-sm font-medium">Ảnh gửi Muse ({project.museImages.length})</span>
+      <ul className="flex flex-wrap gap-3">
+        {project.museImages.map((m, i) => (
+          <li key={m.assetId} className="flex w-20 flex-col gap-1">
+            <div className="relative h-20 w-20 overflow-hidden rounded-md border border-border bg-slate-50">
+              {m.url ? (
+                <img src={m.url} alt={m.label} className="h-full w-full object-cover" />
+              ) : (
+                <span className="flex h-full items-center justify-center text-[11px] text-muted-foreground">Ảnh không còn</span>
+              )}
+              <span className="absolute left-1 top-1 rounded bg-white/90 px-1 text-[11px] font-medium">{i + 1}</span>
+            </div>
+            <span className="line-clamp-2 text-[11px] leading-tight text-muted-foreground">{m.label}</span>
+          </li>
+        ))}
+      </ul>
+    </div>
+  )
+}
+
 /* ---------- Bước 5: Video ---------- */
 
 function VideoTab({ editor, project }: { editor: Editor; project: VideoProjectDto }) {
@@ -991,12 +1248,13 @@ function VideoTab({ editor, project }: { editor: Editor; project: VideoProjectDt
         <div className="flex flex-col gap-4 p-4 pt-0">
           {project.stale.prompt && (
             <StaleBanner
-              text="brief, cốt truyện hoặc kịch bản đã đổi sau khi ghép prompt. Tạo nhanh bị khoá tới khi Viết lại hoặc Giữ nguyên."
+              text="brief, cốt truyện, kịch bản, nhân vật hoặc ảnh gửi Muse đã đổi sau khi ghép prompt. Tạo nhanh bị khoá tới khi Viết lại hoặc Giữ nguyên."
               editor={editor}
               onRewrite={() => void editor.ai('prompt')}
               onKeep={() => void editor.keep('prompt')}
             />
           )}
+          <MuseImagesStrip project={project} />
           <Editable editor={editor}>
             <Field label="Prompt gửi Muse (tiếng Anh)" hint={`${prompt.length}/${VIDEO_PROMPT_MAX}${project.promptManual ? ' · đã sửa tay' : ''}`}>
               <Textarea
@@ -1009,9 +1267,6 @@ function VideoTab({ editor, project }: { editor: Editor; project: VideoProjectDt
               />
             </Field>
           </Editable>
-          {project.brief.references.length > 0 && (
-            <p className="text-xs text-muted-foreground">Gửi kèm {project.brief.references.length} ảnh tham khảo theo thứ tự Image 1…{project.brief.references.length} (vai trò như bước Brief).</p>
-          )}
           <AiBusy editor={editor} />
           <ActionErrors editor={editor} />
           <div className="flex flex-wrap items-center justify-between gap-3 border-t border-border pt-4">

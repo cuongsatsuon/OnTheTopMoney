@@ -36,7 +36,7 @@ import {
 import { handleEvent } from '../modules/notifications/index.ts'
 import { handlePrivacyEvent, resumeStalledRequests, sweepRemovedPages } from '../modules/privacy/index.ts'
 import { handleKnowledgeExtractJob, handleProfilesEvent } from '../modules/profiles/index.ts'
-import { handleGenerateJob as handleStudioGenerateJob, studioReferenceImageIds, sweepStaleVideoJobs } from '../modules/studio/index.ts'
+import { handleGenerateJob as handleStudioGenerateJob, studioKeptImageIds, sweepStaleVideoJobs } from '../modules/studio/index.ts'
 import { handleRouteJob, handleWebhooksPurge, markEventFailed, routeWebhookEvent, runHealthCheck } from '../modules/webhooks/index.ts'
 import { HEARTBEAT_INTERVAL_MS, writeHeartbeat } from './heartbeat.ts'
 import { resolveSweepMode, runRetention, sweepOrphanFiles } from './retention.ts'
@@ -295,8 +295,8 @@ try {
       // Story 6.3: xoá ảnh bài không gắn vào bài nào quá 7 ngày (dòng + file Cloudinary). Story 7.7: giữ ảnh sản phẩm của
       // chiến dịch còn tồn tại (`content` không biết bảng `campaigns` — ghép ở đây).
       'content.media_gc': async () => {
-        // Ảnh sản phẩm của chiến dịch (Story 7.7) + ảnh tham khảo của video đang chờ / đang tạo (Story 10.1).
-        const keep = [...new Set([...(await campaignProductImageIds(dbHandle.db)), ...(await studioReferenceImageIds(dbHandle.db))])]
+        // Ảnh sản phẩm của chiến dịch (Story 7.7) + ảnh Xưởng video: video đang chờ / đang tạo, ảnh brief dự án, thư viện (Story 10.4).
+        const keep = [...new Set([...(await campaignProductImageIds(dbHandle.db)), ...(await studioKeptImageIds(dbHandle.db))])]
         const result = await gcOrphanMedia({ db: dbHandle.db, media, keep, log: logger.child({ component: 'media_gc' }) })
         if (result.deleted > 0 || result.fileErrors > 0) logger.info(result, 'content: đã dọn ảnh bài không gắn bài')
       },

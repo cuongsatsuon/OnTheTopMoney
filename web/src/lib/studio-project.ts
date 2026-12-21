@@ -5,6 +5,8 @@
 //   tác khác (duyệt, Giữ nguyên, AI, Dùng bản này) lưu nốt phần đang chờ trước, rồi thay bản sửa bằng bản server trả về.
 // - Phần thuần (dấu bước, sửa cốt truyện / dàn vai / bảng cảnh, ô giây, ảnh tham khảo) tách khỏi hook để test được
 //   (studio.test.ts). Không log nội dung brief / cốt truyện / kịch bản / góp ý / prompt.
+// - Story 10.4: bước "3 Nhân vật" mở được — mỗi vai gắn một nhân vật thư viện (`characterLinks`, ghi bằng `PATCH` như
+//   một thao tác), duyệt / Giữ nguyên như các bước khác; Video chỉ mở khi nhân vật đã duyệt.
 import {
   VIDEO_CAST_KEYS,
   VIDEO_CAST_MAX,
@@ -18,6 +20,7 @@ import {
   type VideoBriefDraft,
   type VideoCastKey,
   type VideoCastMemberDraft,
+  type VideoCharacterLinks,
   type VideoReferenceRole,
   type VideoSceneDraft,
   type VideoScriptDraft,
@@ -38,20 +41,28 @@ export const PROJECT_CONFLICT_TEXT = 'Dự án vừa đổi ở nơi khác — �
 
 /* ---------- Thanh 6 bước ---------- */
 
-/** Bước làm được trong 10.3 (`script` = bước "2 Kịch bản", gồm cốt truyện + kịch bản). */
-export type ProjectTab = 'brief' | 'script' | 'video'
+/** Bước làm được (`script` = bước "2 Kịch bản", gồm cốt truyện + kịch bản; `characters` từ Story 10.4). */
+export type ProjectTab = 'brief' | 'script' | 'characters' | 'video'
 export type StepMark = 'done' | 'redo' | 'todo'
 
 export const PROJECT_BAR: readonly { n: number; label: string; tab: ProjectTab | null }[] = [
   { n: 1, label: 'Brief', tab: 'brief' },
   { n: 2, label: 'Kịch bản', tab: 'script' },
-  { n: 3, label: 'Nhân vật', tab: null },
+  { n: 3, label: 'Nhân vật', tab: 'characters' },
   { n: 4, label: 'Storyboard', tab: null },
   { n: 5, label: 'Video', tab: 'video' },
   { n: 6, label: 'Hoàn thiện', tab: null },
 ]
 
 type MarkInput = Pick<VideoProjectDto, 'approved' | 'stale' | 'story' | 'script' | 'prompt'>
+
+/** Story 10.4: gắn nhân vật `characterId` cho vai `key` (null = bỏ gắn). */
+export function withLink(links: VideoCharacterLinks, key: VideoCastKey, characterId: string | null): VideoCharacterLinks {
+  const next: VideoCharacterLinks = { ...links }
+  if (characterId) next[key] = characterId
+  else delete next[key]
+  return next
+}
 
 /**
  * Dấu từng bước: đã duyệt / cần làm lại (bước trước đã đổi, hoặc sửa sau khi đã đi tiếp) / chưa làm. Brief chưa duyệt mà đã
@@ -61,21 +72,29 @@ export function stepMarks(p: MarkInput): Record<ProjectTab, StepMark> {
   const brief: StepMark = p.approved.brief ? 'done' : p.story !== null ? 'redo' : 'todo'
   const script: StepMark =
     p.stale.story || p.stale.script ? 'redo' : p.approved.story && p.approved.script ? 'done' : p.prompt !== null ? 'redo' : 'todo'
+  // Nhân vật: cốt truyện đổi sau khi gắn → làm lại; đã duyệt → xong; chưa duyệt mà đã có prompt (nhân vật sửa ở thư viện /
+  // bị xoá sau khi đi tiếp) → làm lại.
+  const characters: StepMark = p.stale.characters ? 'redo' : p.approved.characters ? 'done' : p.prompt !== null ? 'redo' : 'todo'
   const video: StepMark = p.stale.prompt ? 'redo' : p.prompt !== null && p.prompt.trim() !== '' ? 'done' : 'todo'
-  return { brief, script, video }
+  return { brief, script, characters, video }
 }
 
-/** Mở được bước: Brief luôn; Kịch bản khi brief đã duyệt; Video khi brief + cốt truyện + kịch bản đã duyệt. */
+/**
+ * Mở được bước: Brief luôn; Kịch bản khi brief đã duyệt; Nhân vật khi brief + cốt truyện + kịch bản đã duyệt; Video khi
+ * thêm nhân vật đã duyệt.
+ */
 export function canOpenTab(p: Pick<VideoProjectDto, 'approved'>, tab: ProjectTab): boolean {
   if (tab === 'brief') return true
   if (tab === 'script') return p.approved.brief
-  return p.approved.brief && p.approved.story && p.approved.script
+  const scripted = p.approved.brief && p.approved.story && p.approved.script
+  return tab === 'characters' ? scripted : scripted && p.approved.characters
 }
 
 /** Bước mở sẵn khi vào dự án: bước đầu tiên chưa xong (mở được). */
 export function initialTab(p: Pick<VideoProjectDto, 'approved'>): ProjectTab {
   if (!p.approved.brief) return 'brief'
   if (!p.approved.story || !p.approved.script) return 'script'
+  if (!p.approved.characters) return 'characters'
   return 'video'
 }
 
@@ -307,8 +326,13 @@ export function useProjectEditor(id: string, notify: (msg: string) => void) {
     change,
     update,
     save,
-    approve: (step: 'brief' | 'story' | 'script') => run('action', (revision, signal) => post('/approve', { revision, step }, signal)),
-    keep: (step: 'story' | 'script' | 'prompt') => run('action', (revision, signal) => post('/keep', { revision, step }, signal)),
+    approve: (step: 'brief' | 'story' | 'script' | 'characters') => run('action', (revision, signal) => post('/approve', { revision, step }, signal)),
+    keep: (step: 'story' | 'script' | 'characters' | 'prompt') => run('action', (revision, signal) => post('/keep', { revision, step }, signal)),
+    /** Story 10.4: gắn / bỏ nhân vật cho vai (thay cả bảng `characterLinks`). */
+    link: (links: VideoCharacterLinks) =>
+      run('action', (revision, signal) =>
+        apiFetch(`/studio/projects/${id}`, { method: 'PATCH', body: { revision, characterLinks: links }, schema: VideoProjectDto, signal }),
+      ),
     restore: (kind: 'story' | 'script', versionId: string) => run('action', (revision, signal) => post('/restore', { revision, kind, versionId }, signal)),
     ai: (kind: ProjectAiKind, feedback?: string) =>
       run(kind, (revision, signal) => post(PROJECT_AI_PATHS[kind], { revision, ...(feedback?.trim() ? { feedback: feedback.trim() } : {}) }, signal)),

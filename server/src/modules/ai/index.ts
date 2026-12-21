@@ -170,4 +170,11 @@ export {
   type VideoScenesOutput,
   type VideoScriptContext,
   type VideoStoryContext,
+  CHARACTER_DEFAULT_ETHNICITY,
+  CHARACTER_IMAGE_SIZE,
+  CHARACTER_PORTRAIT_OPENING,
+  CHARACTER_SAME_PERSON,
+  CHARACTER_STUDIO_RULES,
+  buildCharacterAnglePrompt,
+  buildCharacterPortraitPrompt,
 } from './prompts/index.ts'

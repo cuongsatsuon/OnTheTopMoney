@@ -8,7 +8,8 @@
 //   lại" (cùng prompt + ảnh + brief + kịch bản), "Dùng lại kịch bản" (video 10.2 cũ → dự án mới), xoá (hỏi xác nhận). Còn
 //   video đang chạy → hỏi lại mỗi 5 giây.
 // Story 10.3: bỏ nháp `sessionStorage` của 10.2 — khoá cũ bị xoá khi tải màn.
-import { ChevronDown, ChevronUp, Clapperboard, FolderOpen, ImagePlus, LogOut, Mail, Plus, RefreshCw, ShieldCheck, Trash2, Video, X } from 'lucide-react'
+// Story 10.4: nút "Thư viện nhân vật & sản phẩm" → `/xuong-video/thu-vien`.
+import { ChevronDown, ChevronUp, Clapperboard, FolderOpen, ImagePlus, LogOut, Mail, Plus, RefreshCw, ShieldCheck, Trash2, UsersRound, Video, X } from 'lucide-react'
 import { useEffect, useRef, useState, type ChangeEvent } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { VIDEO_BRIEF_DRAFT_DEFAULT, VIDEO_PROMPT_MAX, VIDEO_REFERENCE_MAX, type VideoDuration, type VideoJobDto, type VideoProjectSummary } from '@ottm/shared'
@@ -19,6 +20,7 @@ import { JobCard } from '../components/VideoJobCard'
 import { useApp } from '../lib/app-context'
 import { IMAGE_ACCEPT, composerErrorMessage, imageFileIssue, useUploadPostImage } from '../lib/composer'
 import { errorMessageOf } from '../lib/error-messages'
+import { LIBRARY_PATH } from '../lib/studio-library'
 import {
   ASPECT_OPTIONS,
   DURATION_OPTIONS,
@@ -59,7 +61,8 @@ export default function VideoStudio() {
     <Content>
       <PageHeader
         title="Xưởng video"
-        subtitle="Tạo video ngắn bằng Muse theo từng bước: brief → cốt truyện → kịch bản → video — khu riêng, không tự đăng lên trang"
+        subtitle="Tạo video ngắn bằng Muse theo từng bước: brief → cốt truyện → kịch bản → nhân vật → video — khu riêng, không tự đăng lên trang"
+        actions={<LibraryButton />}
       />
       <div className="grid grid-cols-1 gap-6 xl:grid-cols-[minmax(0,1.25fr)_minmax(0,1fr)]">
         <div className="flex min-w-0 flex-col gap-6">
@@ -74,6 +77,17 @@ export default function VideoStudio() {
 }
 
 /* ---------- Tài khoản Muse ---------- */
+
+
+/** Story 10.4: mở thư viện nhân vật + bộ ảnh sản phẩm. */
+function LibraryButton() {
+  const navigate = useNavigate()
+  return (
+    <Button icon={<UsersRound size={15} />} onClick={() => navigate(LIBRARY_PATH)}>
+      Thư viện nhân vật & sản phẩm
+    </Button>
+  )
+}
 
 function MuseCard() {
   const status = useStudioStatus()

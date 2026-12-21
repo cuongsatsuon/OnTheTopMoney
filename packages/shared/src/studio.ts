@@ -8,9 +8,13 @@
 //   → kịch bản (cảnh 4–8 giây, mỗi cảnh tối đa một người nói, số viết bằng chữ — `spellNumbersVi`) → prompt → "Tạo nhanh
 //   1 lần". Mỗi bước duyệt = lưu dấu nội dung (`stepFingerprint`); bước sau ghi dấu bước trước để biết "Bước trước đã
 //   đổi". Bản nháp lỏng (`*Draft`) khi lưu tự động, bản chặt khi duyệt.
+// - Story 10.4: THƯ VIỆN dùng lại cho mọi video — nhân vật (tên, mô tả nhận dạng cố định, giọng, 5 góc ảnh: chân dung chính
+//   AI tạo 4 phương án hoặc ảnh người thật có xác nhận đồng ý, 4 góc phụ AI tạo TỪ chân dung) và bộ ảnh sản phẩm thật (trước
+//   bắt buộc, bên, cận nhãn — không cho AI vẽ lại). Dự án: bước 1 chọn bộ ảnh sản phẩm, bước 3 "Nhân vật" gắn mỗi vai với
+//   một nhân vật (`characterLinks`) rồi duyệt; ảnh gửi Muse (≤ 4) chọn theo thứ tự ưu tiên (`pickMuseImages`).
 // - Video: job `studio.generate` (không retry — Muse có thể đã trừ lượt), thư viện liệt kê theo thời gian tạo.
 import { z } from 'zod'
-import { POST_TARGETS_MAX } from './content.ts'
+import { ImageErrorCode, POST_TARGETS_MAX } from './content.ts'
 
 const IsoDateTime = z.iso.datetime({ offset: false })
 
@@ -142,6 +146,8 @@ const briefShape = (strict: boolean) => ({
     .refine((refs) => refs.filter((r) => r.role === 'character').length <= 1, 'Tối đa 1 ảnh nhân vật')
     .default([]),
   pageIds: z.array(z.uuid()).max(POST_TARGETS_MAX).optional(),
+  /** Story 10.4: bộ ảnh sản phẩm của thư viện; null = ảnh sản phẩm lấy từ `references` như 10.3. Brief cũ → null. */
+  productSetId: z.uuid().nullable().default(null),
 })
 
 /** Brief của một video. Chuỗi tuỳ chọn trống = không có. */
@@ -168,6 +174,7 @@ export const VIDEO_BRIEF_DRAFT_DEFAULT: VideoBriefDraft = {
   aspect: '9:16',
   durationSec: 15,
   references: [],
+  productSetId: null,
 }
 
 /* ---------- Cốt truyện + dàn vai (Story 10.3) ---------- */
@@ -609,8 +616,8 @@ export function stepFingerprint(value: unknown): string {
 export const VIDEO_PROJECT_STEPS = ['brief', 'story', 'script', 'characters', 'storyboard', 'video', 'finish'] as const
 export const VideoProjectStep = z.enum(VIDEO_PROJECT_STEPS)
 export type VideoProjectStep = z.infer<typeof VideoProjectStep>
-/** Các bước đã làm ở Story 10.3 (bước khác hiện "Sắp có"). */
-export const VIDEO_PROJECT_ACTIVE_STEPS = ['brief', 'story', 'script', 'video'] as const satisfies readonly VideoProjectStep[]
+/** Các bước đã làm (10.3: brief → video; 10.4 thêm `characters`); bước khác hiện "Sắp có". */
+export const VIDEO_PROJECT_ACTIVE_STEPS = ['brief', 'story', 'script', 'characters', 'video'] as const satisfies readonly VideoProjectStep[]
 
 /** Lịch sử phiên bản cốt truyện / kịch bản giữ tối đa bấy nhiêu bản. */
 export const VIDEO_VERSIONS_MAX = 10
@@ -637,6 +644,16 @@ export type VideoScriptVersion = z.output<typeof VideoScriptVersion>
 export const VideoReferenceUrl = z.object({ assetId: z.uuid(), url: z.url().nullable() })
 export type VideoReferenceUrl = z.infer<typeof VideoReferenceUrl>
 
+/** Vai → nhân vật thư viện (Story 10.4). Thiếu khoá = vai chưa gắn. */
+export const VideoCharacterLinks = z
+  .object({ c1: z.uuid().optional(), c2: z.uuid().optional(), c3: z.uuid().optional() })
+  .strict()
+export type VideoCharacterLinks = z.infer<typeof VideoCharacterLinks>
+
+/** Một ảnh sẽ gửi Muse (Story 10.4) theo thứ tự, kèm nhãn tiếng Việt ("Sản phẩm — mặt trước", "Lan — chân dung"). */
+export const VideoMuseImage = z.object({ assetId: z.uuid(), url: z.url().nullable(), label: z.string() })
+export type VideoMuseImage = z.infer<typeof VideoMuseImage>
+
 /**
  * Một dự án video. `approved.*` chỉ `true` khi dấu đã duyệt bằng dấu hiện tại; `stale.*` = bước trước đã đổi so với lúc
  * viết bước này. `storyVersions` / `scriptVersions` mới nhất trước.
@@ -652,9 +669,13 @@ export const VideoProjectDto = z.object({
   /** Prompt đã sửa tay (không phải bản AI ghép nguyên). */
   promptManual: z.boolean(),
   references: z.array(VideoReferenceUrl),
+  /** Story 10.4: vai → nhân vật thư viện (có thể trỏ tới nhân vật đã bị xoá — bước 3 báo). */
+  characterLinks: VideoCharacterLinks,
+  /** Story 10.4: ảnh sẽ gửi Muse (≤ `VIDEO_REFERENCE_MAX`) theo thứ tự, kèm nhãn — `pickMuseImages`. */
+  museImages: z.array(VideoMuseImage),
   revision: z.number().int().nonnegative(),
-  approved: z.object({ brief: z.boolean(), story: z.boolean(), script: z.boolean() }),
-  stale: z.object({ story: z.boolean(), script: z.boolean(), prompt: z.boolean() }),
+  approved: z.object({ brief: z.boolean(), story: z.boolean(), script: z.boolean(), characters: z.boolean() }),
+  stale: z.object({ story: z.boolean(), script: z.boolean(), characters: z.boolean(), prompt: z.boolean() }),
   storyVersions: z.array(VideoStoryVersion),
   scriptVersions: z.array(VideoScriptVersion),
   createdAt: IsoDateTime,
@@ -693,16 +714,18 @@ export const PatchVideoProjectRequest = z
     story: VideoStoryDraft.optional(),
     script: VideoScriptDraft.optional(),
     prompt: z.string().max(VIDEO_PROMPT_MAX, `Prompt tối đa ${VIDEO_PROMPT_MAX} ký tự`).optional(),
+    /** Story 10.4: thay cả bảng vai → nhân vật (khoá không còn trong dàn vai bị bỏ khi lưu). */
+    characterLinks: VideoCharacterLinks.optional(),
   })
   .strict()
 export type PatchVideoProjectRequest = z.input<typeof PatchVideoProjectRequest>
 
 /** `POST /api/v1/studio/projects/:id/approve` — duyệt một bước (kiểm chặt). */
-export const ApproveVideoProjectRequest = z.object({ revision: Revision, step: z.enum(['brief', 'story', 'script']) }).strict()
+export const ApproveVideoProjectRequest = z.object({ revision: Revision, step: z.enum(['brief', 'story', 'script', 'characters']) }).strict()
 export type ApproveVideoProjectRequest = z.input<typeof ApproveVideoProjectRequest>
 
 /** `POST /api/v1/studio/projects/:id/keep` — "Giữ nguyên": bước này hết "Bước trước đã đổi", không gọi AI. */
-export const KeepVideoProjectRequest = z.object({ revision: Revision, step: z.enum(['story', 'script', 'prompt']) }).strict()
+export const KeepVideoProjectRequest = z.object({ revision: Revision, step: z.enum(['story', 'script', 'characters', 'prompt']) }).strict()
 export type KeepVideoProjectRequest = z.input<typeof KeepVideoProjectRequest>
 
 /** `POST /api/v1/studio/projects/:id/{story|script|prompt}` — AI viết (có `feedback` và đã có bản → sửa theo góp ý). */
@@ -818,3 +841,270 @@ export type VideoJobDto = z.infer<typeof VideoJobDto>
 /** `GET /api/v1/studio/jobs` — mới nhất trước, tối đa `VIDEO_JOBS_LIST_MAX`. */
 export const VideoJobsResponse = z.object({ jobs: z.array(VideoJobDto) })
 export type VideoJobsResponse = z.infer<typeof VideoJobsResponse>
+
+/* ---------- Thư viện nhân vật + bộ ảnh sản phẩm (Story 10.4) ---------- */
+
+/** Năm góc ảnh của một nhân vật: chân dung chính (AI 4 phương án hoặc ảnh thật) + 4 góc phụ AI tạo TỪ chân dung. */
+export const VIDEO_CHARACTER_ANGLES = ['front', 'left', 'right', 'profile', 'body'] as const
+export const VideoCharacterAngle = z.enum(VIDEO_CHARACTER_ANGLES)
+export type VideoCharacterAngle = z.infer<typeof VideoCharacterAngle>
+export const VIDEO_CHARACTER_ANGLE_LABEL: Record<VideoCharacterAngle, string> = {
+  front: 'Chân dung chính',
+  left: '¾ trái',
+  right: '¾ phải',
+  profile: 'Nghiêng',
+  body: 'Toàn thân',
+}
+/** Bốn góc phụ (trừ `front`). */
+export const VIDEO_CHARACTER_EXTRA_ANGLES = ['left', 'right', 'profile', 'body'] as const satisfies readonly VideoCharacterAngle[]
+export const VideoCharacterExtraAngle = z.enum(VIDEO_CHARACTER_EXTRA_ANGLES)
+export type VideoCharacterExtraAngle = z.infer<typeof VideoCharacterExtraAngle>
+
+/** Ba ảnh thật của một bộ sản phẩm: mặt trước (bắt buộc), mặt bên, cận nhãn. */
+export const VIDEO_PRODUCT_ANGLES = ['front', 'side', 'label'] as const
+export const VideoProductAngle = z.enum(VIDEO_PRODUCT_ANGLES)
+export type VideoProductAngle = z.infer<typeof VideoProductAngle>
+export const VIDEO_PRODUCT_ANGLE_LABEL: Record<VideoProductAngle, string> = {
+  front: 'Mặt trước',
+  side: 'Mặt bên',
+  label: 'Cận nhãn',
+}
+
+export const VIDEO_CHARACTERS_MAX = 50
+export const VIDEO_PRODUCT_SETS_MAX = 50
+/** Mỗi lượt "AI tạo chân dung" ra bấy nhiêu phương án. */
+export const VIDEO_PORTRAIT_CANDIDATES = 4
+/** Giữ bấy nhiêu phương án gần nhất (cũ hơn bị bỏ khỏi danh sách; cron dọn sau 7 ngày). */
+export const VIDEO_PORTRAIT_KEEP = 8
+/** Mô tả nhận dạng cố định của nhân vật thư viện. */
+export const VIDEO_LOOK_MAX = 500
+export const VIDEO_CHARACTER_NAME_MAX = VIDEO_CAST_NAME_MAX
+export const VIDEO_CHARACTER_VOICE_MAX = VIDEO_CAST_VOICE_MAX
+export const VIDEO_PRODUCT_SET_NAME_MAX = 80
+/** Ô tick bắt buộc khi tải ảnh người thật. */
+export const VIDEO_CONSENT_TEXT = 'Tôi đã có sự đồng ý của người trong ảnh để dùng ảnh này tạo video AI'
+
+/** Trạng thái một ô ảnh của thư viện (đọc từ `media_assets`): chờ tạo / dùng được / lỗi (kể cả ảnh không còn). */
+export const STUDIO_IMAGE_STATUSES = ['pending', 'ready', 'failed'] as const
+export const StudioImageStatus = z.enum(STUDIO_IMAGE_STATUSES)
+export type StudioImageStatus = z.infer<typeof StudioImageStatus>
+
+/**
+ * Một ô ảnh: `url` có khi `ready`. Ô `pending` quá `IMAGE_PENDING_MS` đọc ra `failed IMAGE_FAILED` (tạo lại được); ô không
+ * còn trong DB → `url: null, status: 'failed'`.
+ */
+export const StudioImage = z.object({
+  assetId: z.uuid(),
+  url: z.url().nullable(),
+  status: StudioImageStatus,
+  errorCode: ImageErrorCode.nullable(),
+})
+export type StudioImage = z.infer<typeof StudioImage>
+
+const angleImages = z.object({
+  front: StudioImage.nullable(),
+  left: StudioImage.nullable(),
+  right: StudioImage.nullable(),
+  profile: StudioImage.nullable(),
+  body: StudioImage.nullable(),
+})
+
+/** Nhân vật thư viện. `ready` = chân dung chính đang `ready`; `usedBy` = số dự án đang gắn. */
+export const StudioCharacterDto = z.object({
+  id: z.uuid(),
+  name: z.string(),
+  /** Mô tả nhận dạng cố định (tiếng Việt) — prompt ảnh và prompt video dùng. */
+  look: z.string(),
+  voice: z.string(),
+  /** Đã xác nhận có đồng ý của người trong ảnh thật. */
+  consent: z.boolean(),
+  revision: z.number().int().nonnegative(),
+  /** Phương án chân dung AI, mới nhất trước (≤ `VIDEO_PORTRAIT_KEEP`). */
+  candidates: z.array(StudioImage),
+  angles: angleImages,
+  ready: z.boolean(),
+  usedBy: z.number().int().nonnegative(),
+  createdAt: IsoDateTime,
+  updatedAt: IsoDateTime,
+})
+export type StudioCharacterDto = z.infer<typeof StudioCharacterDto>
+
+/** `GET /api/v1/studio/characters` — mới sửa trước. */
+export const StudioCharactersResponse = z.object({ characters: z.array(StudioCharacterDto) })
+export type StudioCharactersResponse = z.infer<typeof StudioCharactersResponse>
+
+/** Bộ ảnh sản phẩm thật. */
+export const StudioProductSetDto = z.object({
+  id: z.uuid(),
+  name: z.string(),
+  images: z.object({ front: StudioImage.nullable(), side: StudioImage.nullable(), label: StudioImage.nullable() }),
+  revision: z.number().int().nonnegative(),
+  usedBy: z.number().int().nonnegative(),
+  createdAt: IsoDateTime,
+  updatedAt: IsoDateTime,
+})
+export type StudioProductSetDto = z.infer<typeof StudioProductSetDto>
+
+/** `GET /api/v1/studio/product-sets` — mới sửa trước. */
+export const StudioProductSetsResponse = z.object({ productSets: z.array(StudioProductSetDto) })
+export type StudioProductSetsResponse = z.infer<typeof StudioProductSetsResponse>
+
+const characterName = z
+  .string()
+  .trim()
+  .min(1, 'Nhập tên nhân vật')
+  .max(VIDEO_CHARACTER_NAME_MAX, `Tên tối đa ${VIDEO_CHARACTER_NAME_MAX} ký tự`)
+const lookText = z.string().max(VIDEO_LOOK_MAX, `Mô tả tối đa ${VIDEO_LOOK_MAX} ký tự`)
+const voiceText = z.string().max(VIDEO_CHARACTER_VOICE_MAX, `Giọng tối đa ${VIDEO_CHARACTER_VOICE_MAX} ký tự`)
+
+/** `POST /api/v1/studio/characters` → 201. `look` được rỗng (AI tạo chân dung thì cần). `consent: true` = đã xác nhận. */
+export const CreateStudioCharacterRequest = z
+  .object({ name: characterName, look: lookText, voice: voiceText.optional(), consent: z.boolean().optional() })
+  .strict()
+export type CreateStudioCharacterRequest = z.input<typeof CreateStudioCharacterRequest>
+
+/**
+ * `PATCH /api/v1/studio/characters/:id` — lưu tự động (tên / mô tả / giọng giữ nguyên chuỗi người gõ, tên được rỗng giữa
+ * lúc gõ) và gắn / bỏ ảnh từng góc. `revision` lệch → 409. Ảnh tải lên cần `consent` (đã có hoặc gửi `consent: true`).
+ */
+export const PatchStudioCharacterRequest = z
+  .object({
+    revision: Revision,
+    name: z.string().max(VIDEO_CHARACTER_NAME_MAX, `Tên tối đa ${VIDEO_CHARACTER_NAME_MAX} ký tự`).optional(),
+    look: lookText.optional(),
+    voice: voiceText.optional(),
+    consent: z.literal(true).optional(),
+    angles: z
+      .object({
+        front: z.uuid().nullable().optional(),
+        left: z.uuid().nullable().optional(),
+        right: z.uuid().nullable().optional(),
+        profile: z.uuid().nullable().optional(),
+        body: z.uuid().nullable().optional(),
+      })
+      .strict()
+      .optional(),
+  })
+  .strict()
+export type PatchStudioCharacterRequest = z.input<typeof PatchStudioCharacterRequest>
+
+/** `POST /api/v1/studio/characters/:id/portraits` — AI tạo `VIDEO_PORTRAIT_CANDIDATES` chân dung. */
+export const RevisionRequest = z.object({ revision: Revision }).strict()
+export type RevisionRequest = z.input<typeof RevisionRequest>
+
+/** `POST /api/v1/studio/characters/:id/angles` — AI tạo các góc phụ từ chân dung chính (mỗi góc một ô). */
+export const GenerateAnglesRequest = z
+  .object({
+    revision: Revision,
+    angles: z
+      .array(VideoCharacterExtraAngle)
+      .min(1, 'Chọn ít nhất 1 góc')
+      .max(VIDEO_CHARACTER_EXTRA_ANGLES.length)
+      .refine((xs) => new Set(xs).size === xs.length, 'Góc bị trùng'),
+  })
+  .strict()
+export type GenerateAnglesRequest = z.input<typeof GenerateAnglesRequest>
+
+const productSetName = z
+  .string()
+  .trim()
+  .min(1, 'Nhập tên bộ ảnh')
+  .max(VIDEO_PRODUCT_SET_NAME_MAX, `Tên tối đa ${VIDEO_PRODUCT_SET_NAME_MAX} ký tự`)
+
+/** `POST /api/v1/studio/product-sets` → 201. Ảnh phải là ảnh chụp thật (tải lên) và `ready`; `front` bắt buộc. */
+export const CreateStudioProductSetRequest = z
+  .object({
+    name: productSetName,
+    images: z.object({ front: z.uuid('Cần ảnh mặt trước'), side: z.uuid().optional(), label: z.uuid().optional() }).strict(),
+  })
+  .strict()
+export type CreateStudioProductSetRequest = z.input<typeof CreateStudioProductSetRequest>
+
+/** `PATCH /api/v1/studio/product-sets/:id` — `front` không được bỏ (null). */
+export const PatchStudioProductSetRequest = z
+  .object({
+    revision: Revision,
+    name: productSetName.optional(),
+    images: z
+      .object({ front: z.uuid('Cần ảnh mặt trước').optional(), side: z.uuid().nullable().optional(), label: z.uuid().nullable().optional() })
+      .strict()
+      .optional(),
+  })
+  .strict()
+export type PatchStudioProductSetRequest = z.input<typeof PatchStudioProductSetRequest>
+
+/* ---------- Ảnh gửi Muse (Story 10.4) ---------- */
+
+const PRODUCT_IMAGE_WORD: Record<VideoProductAngle, string> = { front: 'mặt trước', side: 'mặt bên', label: 'cận nhãn' }
+
+/** Ảnh gửi Muse là gì (để prompt ghi "Image N is …"). `angle: null` = ảnh sản phẩm lấy từ brief (không rõ góc). */
+export type MuseImageRole =
+  | { kind: 'product'; angle: VideoProductAngle | null }
+  | { kind: 'character'; key: VideoCastKey; name: string }
+  | { kind: 'style' }
+
+export interface MuseImagePick {
+  assetId: string
+  label: string
+  role: MuseImageRole
+}
+
+export interface MuseImageInput {
+  brief: { references: readonly VideoReference[] }
+  /** Ảnh của bộ sản phẩm (id theo góc); null = brief không chọn bộ / bộ đã bị xoá. */
+  productSet: { images: Partial<Record<VideoProductAngle, string>> } | null
+  cast: readonly { key: VideoCastKey; name: string }[]
+  /** Vai đã gắn nhân vật → id chân dung chính (null = chưa có / nhân vật đã bị xoá). Khoá thiếu = vai chưa gắn. */
+  portraits: Partial<Record<VideoCastKey, string | null>>
+  /** Ảnh có trong kho và đang `ready`. */
+  isReady: (assetId: string) => boolean
+}
+
+/**
+ * Chọn ≤ `VIDEO_REFERENCE_MAX` ảnh gửi Muse theo thứ tự ưu tiên (Story 10.4, thuần — server và web dùng chung):
+ * sản phẩm mặt trước → chân dung `c1` → sản phẩm cận nhãn → chân dung `c2` → sản phẩm mặt bên → chân dung `c3` → ảnh
+ * `brief.references` còn lại theo thứ tự brief (bỏ ảnh vai trò `character` khi có ít nhất một vai đã gắn nhân vật). Không
+ * có bộ sản phẩm → ô sản phẩm lấy lần lượt ảnh `product` của brief (như 10.3). Ảnh chưa `ready` / không còn → bỏ qua, lấy
+ * ảnh kế; bỏ ảnh trùng. Ảnh `character` của brief (khi chưa vai nào gắn) gắn với vai `c1` như 10.3.
+ */
+export function pickMuseImages(input: MuseImageInput): MuseImagePick[] {
+  const out: MuseImagePick[] = []
+  const used = new Set<string>()
+  const push = (assetId: string | null | undefined, label: string, role: MuseImageRole): boolean => {
+    if (out.length >= VIDEO_REFERENCE_MAX || !assetId || used.has(assetId) || !input.isReady(assetId)) return false
+    used.add(assetId)
+    out.push({ assetId, label, role })
+    return true
+  }
+  const nameOf = (key: VideoCastKey) => input.cast.find((c) => c.key === key)?.name.trim() ?? ''
+  const briefProducts = input.brief.references.filter((r) => r.role === 'product')
+  let nextBriefProduct = 0
+  const product = (angle: VideoProductAngle) => {
+    if (input.productSet) {
+      push(input.productSet.images[angle], `Sản phẩm — ${PRODUCT_IMAGE_WORD[angle]}`, { kind: 'product', angle })
+      return
+    }
+    while (nextBriefProduct < briefProducts.length) {
+      if (push(briefProducts[nextBriefProduct++]!.assetId, 'Sản phẩm', { kind: 'product', angle: null })) return
+    }
+  }
+  const portrait = (key: VideoCastKey) => {
+    if (!input.cast.some((c) => c.key === key)) return
+    const name = nameOf(key) || 'Nhân vật'
+    push(input.portraits[key], `${name} — chân dung`, { kind: 'character', key, name })
+  }
+  product('front')
+  portrait('c1')
+  product('label')
+  portrait('c2')
+  product('side')
+  portrait('c3')
+  const linked = input.cast.some((c) => c.key in input.portraits)
+  for (const r of input.brief.references) {
+    if (r.role === 'character') {
+      if (!linked) push(r.assetId, 'Nhân vật (ảnh brief)', { kind: 'character', key: 'c1', name: nameOf('c1') })
+    } else if (r.role === 'product') push(r.assetId, 'Sản phẩm', { kind: 'product', angle: null })
+    else push(r.assetId, 'Phong cách', { kind: 'style' })
+  }
+  return out
+}

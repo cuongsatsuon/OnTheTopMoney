@@ -102,7 +102,8 @@ export {
 // Story 7.6: consumer `events.content` — gỡ trang (`page.removed`) huỷ bài chưa đăng của trang đó (`PAGE_REMOVED`).
 export { handleContentEvent, type ContentEventDeps, type ContentEventResult } from './events.ts'
 // Sinh ảnh AI (Story 6.3, AD-14): yêu cầu 4 ô + job `content.image.generate`; cron dọn ảnh không gắn bài. Story 6.6: ảnh
-// tham khảo (`referenceId`, Images API edits).
+// tham khảo (`referenceId`, Images API edits). Story 10.4: `requestPromptImages` — ô ảnh từ prompt dựng sẵn (ảnh nhân vật
+// Xưởng video), cỡ ảnh theo payload.
 export {
   ImageGenerateRetryableError,
   REFERENCE_VALIDATION,
@@ -111,8 +112,10 @@ export {
   handleImageGenerateJob,
   listGeneratedImages,
   requestImageGeneration,
+  requestPromptImages,
   type ImageGenerateDeps,
   type ImageGenerateOutcome,
+  type PromptImagesInput,
   type RequestImagesDeps,
 } from './images.ts'
 export { MEDIA_GC_AFTER_MS, MEDIA_GC_BATCH, gcOrphanMedia, type MediaGcDeps, type MediaGcResult } from './media-gc.ts'

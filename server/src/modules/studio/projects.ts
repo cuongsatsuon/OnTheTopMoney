@@ -8,6 +8,10 @@
 //   sửa theo góp ý. Kiểm `revision` trước khi gọi AI và ghi bằng `UPDATE … WHERE revision = $r` — có bản lưu khác xen giữa
 //   → 409, kết quả AI bị bỏ (`ai_usage` vẫn ghi). Bản cũ + bản AI vào lịch sử phiên bản (≤ 10, mới nhất trước).
 // - Dựng dự án từ video 10.2 cũ (`fromJobId`), tạo video từ dự án (`createProjectVideoJob` → luồng `createVideoJob`).
+// - Story 10.4: bước 3 "Nhân vật" — mỗi vai gắn một nhân vật thư viện (`character_links`). Dấu bước chứa `revision` của
+//   từng nhân vật → sửa nhân vật ở thư viện tự làm dự án hết duyệt. Ảnh gửi Muse = `pickMuseImages` (bộ sản phẩm của brief
+//   + chân dung các vai + ảnh brief); dấu prompt = `{kịch bản, nhân vật, id ảnh Muse}`. Prompt lấy mô tả / giọng của nhân
+//   vật đã gắn (không chép ngược vào `cast` — tránh kịch bản "đã đổi" dây chuyền).
 // jsonb luôn đọc lại qua schema: dòng hỏng → brief nháp mặc định, cốt truyện / kịch bản null, phiên bản hỏng bị bỏ (không
 // 500). Không log nội dung brief / cốt truyện / kịch bản / góp ý / prompt.
 import { randomUUID } from 'node:crypto'
@@ -31,9 +35,11 @@ import {
   VideoStoryDraft,
   VideoStoryVersion,
   normalizeScript,
+  pickMuseImages,
   scriptIssues,
   stepFingerprint,
   withSpeakersOnScreen,
+  type MuseImagePick,
   type ApproveVideoProjectRequest,
   type BrandProfileDto,
   type CreateVideoProjectRequest,
@@ -41,7 +47,9 @@ import {
   type PatchVideoProjectRequest,
   type RestoreVersionRequest,
   type VideoAiRequest,
+  type VideoCastKey,
   type VideoCastMember,
+  type VideoCharacterLinks,
   type VideoJobDto,
   type VideoProjectDto,
   type VideoProjectStep,
@@ -65,6 +73,7 @@ import {
   type VideoBrand,
 } from '../ai/index.ts'
 import { commonBrandProfile, uploadedImagesById } from '../content/index.ts'
+import { charactersByIds, idsByKey, productSetInfo, type LinkedCharacter } from './library.ts'
 import { videoJobs, videoProjects, type StoredApprovals, type VideoProjectRow } from './schema.ts'
 import { createVideoJob, type StudioDeps, type StudioPromptDeps } from './service.ts'
 
@@ -93,15 +102,65 @@ interface Fingerprints {
   brief: string
   story: string
   script: string
+  /** Story 10.4: `{story, links, chars: [{key, id, revision}]}`. */
+  characters: string
+  /** Story 10.4: `{script, characters, images}` — gốc của prompt. */
+  prompt: string
+}
+
+/**
+ * Brief đưa vào dấu: `productSetId` null (mọi brief trước 10.4) không đưa vào — dấu brief / cốt truyện / kịch bản của dự án
+ * 10.3 không đổi sau khi thêm trường.
+ */
+function briefForFingerprint(brief: BriefDraft): Partial<BriefDraft> {
+  if (brief.productSetId !== null) return brief
+  const out: Partial<BriefDraft> = { ...brief }
+  delete out.productSetId
+  return out
 }
 
 /** Dấu từng bước: `brief`, `{brief, story}`, `{brief, story, script}`. */
-function fingerprintsOf(brief: BriefDraft, story: StoryDraft | null, script: ScriptDraft | null): Fingerprints {
+function fingerprintsOf(brief: BriefDraft, story: StoryDraft | null, script: ScriptDraft | null): Pick<Fingerprints, 'brief' | 'story' | 'script'> {
+  const b = briefForFingerprint(brief)
   return {
-    brief: stepFingerprint(brief),
-    story: stepFingerprint({ brief, story }),
-    script: stepFingerprint({ brief, story, script }),
+    brief: stepFingerprint(b),
+    story: stepFingerprint({ brief: b, story }),
+    script: stepFingerprint({ brief: b, story, script }),
   }
+}
+
+/** Dữ liệu ngoài dòng dự án (Story 10.4): nhân vật đã gắn, bộ sản phẩm của brief, ảnh còn dùng được (id → url). */
+interface ProjectContext {
+  characters: ReadonlyMap<string, LinkedCharacter>
+  productSet: { id: string; name: string; images: Partial<Record<'front' | 'side' | 'label', string>> } | null
+  images: ReadonlyMap<string, { url: string }>
+}
+
+/** Vai → nhân vật: chỉ khoá vai hợp lệ + id uuid (dòng hỏng → bỏ phần hỏng). */
+const linksOf = (value: unknown): VideoCharacterLinks => idsByKey(value, VIDEO_CAST_KEYS)
+
+/** Bỏ link của vai không còn trong dàn vai. */
+const castLinks = (links: VideoCharacterLinks, story: StoryDraft | null): VideoCharacterLinks =>
+  Object.fromEntries(VIDEO_CAST_KEYS.flatMap((k) => (links[k] && story?.cast.some((c) => c.key === k) ? [[k, links[k]]] : [])))
+
+/** Dấu bước nhân vật: cốt truyện + bảng link + `revision` từng nhân vật (đã xoá → null). */
+function charactersFingerprint(storyFp: string, links: VideoCharacterLinks, characters: ReadonlyMap<string, LinkedCharacter>): string {
+  const chars = VIDEO_CAST_KEYS.flatMap((key) => {
+    const id = links[key]
+    return id ? [{ key, id, revision: characters.get(id)?.revision ?? null }] : []
+  })
+  return stepFingerprint({ story: storyFp, links, chars })
+}
+
+/** Ảnh gửi Muse của dự án (Story 10.4). */
+function museImagesOf(brief: BriefDraft, story: StoryDraft | null, links: VideoCharacterLinks, ctx: ProjectContext): MuseImagePick[] {
+  const cast = story?.cast ?? []
+  const portraits: Partial<Record<VideoCastKey, string | null>> = {}
+  for (const c of cast) {
+    const id = links[c.key]
+    if (id) portraits[c.key] = ctx.characters.get(id)?.front ?? null
+  }
+  return pickMuseImages({ brief, productSet: ctx.productSet, cast, portraits, isReady: (assetId) => ctx.images.has(assetId) })
 }
 
 interface ProjectState {
@@ -109,9 +168,12 @@ interface ProjectState {
   brief: BriefDraft
   story: StoryDraft | null
   script: ScriptDraft | null
+  links: VideoCharacterLinks
   storyVersions: StoryVersion[]
   scriptVersions: ScriptVersion[]
   approvals: StoredApprovals
+  ctx: ProjectContext
+  museImages: MuseImagePick[]
   fp: Fingerprints
   approved: VideoProjectDto['approved']
   stale: VideoProjectDto['stale']
@@ -121,42 +183,73 @@ function approvalsOf(value: unknown): StoredApprovals {
   const out: StoredApprovals = {}
   if (!value || typeof value !== 'object') return out
   const v = value as Record<string, unknown>
-  for (const k of ['brief', 'story', 'script'] as const) if (typeof v[k] === 'string') out[k] = v[k]
+  for (const k of ['brief', 'story', 'script', 'characters'] as const) if (typeof v[k] === 'string') out[k] = v[k]
   return out
 }
 
-function stateOf(row: VideoProjectRow): ProjectState {
+/** Nhân vật đã gắn, bộ sản phẩm, ảnh còn dùng được của một dự án. */
+async function contextOf(db: DbExecutor, brief: BriefDraft, links: VideoCharacterLinks): Promise<ProjectContext> {
+  const characters = await charactersByIds(db, Object.values(links))
+  const productSet = await productSetInfo(db, brief.productSetId)
+  const ids = [
+    ...brief.references.map((r) => r.assetId),
+    ...Object.values(productSet?.images ?? {}),
+    ...[...characters.values()].flatMap((c) => (c.front ? [c.front] : [])),
+  ]
+  return { characters, productSet, images: await uploadedImagesById(db, ids) }
+}
+
+/** Dòng + ngữ cảnh → trạng thái (dấu, đã duyệt, "đã đổi", ảnh Muse). */
+function stateOf(row: VideoProjectRow, ctx: ProjectContext): ProjectState {
   const brief = parseStored(VideoBriefDraft, row.brief) ?? VIDEO_BRIEF_DRAFT_DEFAULT
   const story = parseStored(VideoStoryDraft, row.story)
   const script = parseStored(VideoScriptDraft, row.script)
+  const links = linksOf(row.characterLinks)
   const approvals = approvalsOf(row.approvals)
-  const fp = fingerprintsOf(brief, story, script)
+  const base = fingerprintsOf(brief, story, script)
+  const museImages = museImagesOf(brief, story, links, ctx)
+  const characters = charactersFingerprint(base.story, links, ctx.characters)
+  const fp: Fingerprints = {
+    ...base,
+    characters,
+    prompt: stepFingerprint({ script: base.script, characters, images: museImages.map((m) => m.assetId) }),
+  }
   return {
     row,
     brief,
     story,
     script,
+    links,
     storyVersions: parseVersions(VideoStoryVersion, row.storyVersions),
     scriptVersions: parseVersions(VideoScriptVersion, row.scriptVersions),
     approvals,
+    ctx,
+    museImages,
     fp,
     approved: {
       brief: approvals.brief === fp.brief,
       story: story !== null && approvals.story === fp.story,
       script: script !== null && approvals.script === fp.script,
+      characters: story !== null && approvals.characters === fp.characters,
     },
     stale: {
       story: story !== null && row.storyBasedOn !== fp.brief,
       script: script !== null && row.scriptBasedOn !== fp.story,
-      prompt: row.prompt !== null && row.promptBasedOn !== fp.script,
+      characters: row.charactersBasedOn !== null && row.charactersBasedOn !== fp.story,
+      prompt: row.prompt !== null && row.promptBasedOn !== fp.prompt,
     },
   }
 }
 
+async function stateOfRow(db: DbExecutor, row: VideoProjectRow): Promise<ProjectState> {
+  const brief = parseStored(VideoBriefDraft, row.brief) ?? VIDEO_BRIEF_DRAFT_DEFAULT
+  return stateOf(row, await contextOf(db, brief, linksOf(row.characterLinks)))
+}
+
 const titleOf = (brief: BriefDraft, story: StoryDraft | null) => story?.title.trim() || brief.productName.trim() || VIDEO_PROJECT_UNTITLED
 
-function toDto(state: ProjectState, images: ReadonlyMap<string, { url: string }>): VideoProjectDto {
-  const { row } = state
+function toDto(state: ProjectState): VideoProjectDto {
+  const { row, ctx } = state
   return {
     id: row.id,
     title: titleOf(state.brief, state.story),
@@ -165,7 +258,9 @@ function toDto(state: ProjectState, images: ReadonlyMap<string, { url: string }>
     script: state.script,
     prompt: row.prompt,
     promptManual: row.promptManual,
-    references: state.brief.references.map((r) => ({ assetId: r.assetId, url: images.get(r.assetId)?.url ?? null })),
+    references: state.brief.references.map((r) => ({ assetId: r.assetId, url: ctx.images.get(r.assetId)?.url ?? null })),
+    characterLinks: state.links,
+    museImages: state.museImages.map((m) => ({ assetId: m.assetId, url: ctx.images.get(m.assetId)?.url ?? null, label: m.label })),
     revision: row.revision,
     approved: state.approved,
     stale: state.stale,
@@ -177,12 +272,7 @@ function toDto(state: ProjectState, images: ReadonlyMap<string, { url: string }>
 }
 
 async function dtoOf(db: DbExecutor, row: VideoProjectRow): Promise<VideoProjectDto> {
-  const state = stateOf(row)
-  const images = await uploadedImagesById(
-    db,
-    state.brief.references.map((r) => r.assetId),
-  )
-  return toDto(state, images)
+  return toDto(await stateOfRow(db, row))
 }
 
 /* ---------- Lỗi ---------- */
@@ -213,7 +303,7 @@ async function loadRow(db: DbExecutor, id: string): Promise<VideoProjectRow> {
 async function loadState(db: DbExecutor, id: string, revision: number): Promise<ProjectState> {
   const row = await loadRow(db, id)
   if (row.revision !== revision) throw conflict()
-  return stateOf(row)
+  return stateOfRow(db, row)
 }
 
 type ProjectValues = Partial<Omit<typeof videoProjects.$inferInsert, 'id' | 'revision' | 'createdAt' | 'updatedAt'>>
@@ -256,8 +346,9 @@ const withoutApproval = (approvals: StoredApprovals, step: keyof StoredApprovals
 /* ---------- Danh sách / tạo / xem / xoá ---------- */
 
 /** Bước xa nhất đã tới. */
-function furthestStep(row: Pick<VideoProjectRow, 'story' | 'script' | 'prompt'>): VideoProjectStep {
+function furthestStep(row: Pick<VideoProjectRow, 'story' | 'script' | 'prompt'> & { characters?: boolean }): VideoProjectStep {
   if (row.prompt !== null) return 'video'
+  if (row.characters) return 'characters'
   if (row.script !== null) return 'script'
   if (row.story !== null) return 'story'
   return 'brief'
@@ -272,6 +363,7 @@ export async function listVideoProjects(db: DbExecutor): Promise<VideoProjectSum
       story: videoProjects.story,
       script: videoProjects.script,
       prompt: videoProjects.prompt,
+      approvals: videoProjects.approvals,
       updatedAt: videoProjects.updatedAt,
     })
     .from(videoProjects)
@@ -284,7 +376,7 @@ export async function listVideoProjects(db: DbExecutor): Promise<VideoProjectSum
       id: r.id,
       title: titleOf(brief, story),
       productName: brief.productName.trim(),
-      step: furthestStep({ story, script: parseStored(VideoScriptDraft, r.script), prompt: r.prompt }),
+      step: furthestStep({ story, script: parseStored(VideoScriptDraft, r.script), prompt: r.prompt, characters: approvalsOf(r.approvals).characters !== undefined }),
       updatedAt: r.updatedAt.toISOString(),
     }
   })
@@ -358,6 +450,8 @@ export async function deleteVideoProject(db: DbExecutor, id: string): Promise<vo
 /**
  * Lưu tự động (bản nháp lỏng). `story` / `script` / `prompt` gửi lên khi bước đó chưa có (tự viết thay AI) → `*_based_on`
  * = dấu hiện tại của bước trước. Gửi `prompt` → `prompt_manual`. `dialogue`: người nói tự vào `onScreen`.
+ * Story 10.4: `characterLinks` thay cả bảng (link của vai không còn trong dàn vai bị bỏ; nhân vật không còn → 400 path
+ * `characterLinks.<vai>`) và đặt `characters_based_on` = dấu cốt truyện hiện tại.
  */
 export async function patchVideoProject(
   deps: ProjectDeps,
@@ -370,6 +464,14 @@ export async function patchVideoProject(
   const script = input.script ? withSpeakersOnScreen(VideoScriptDraft.parse(input.script), brief.voice) : state.script
   const fp = fingerprintsOf(brief, story, script)
   const values: ProjectValues = {}
+  if (input.characterLinks) {
+    const links = castLinks(input.characterLinks, story)
+    const found = await charactersByIds(deps.db, Object.values(links))
+    const missing = VIDEO_CAST_KEYS.filter((k) => links[k] && !found.has(links[k]))
+    if (missing.length) throw invalidMany(missing.map((k) => ({ path: ['characterLinks', k], message: 'Nhân vật không còn — chọn lại' })))
+    values.characterLinks = links
+    values.charactersBasedOn = fp.story
+  }
   if (input.brief) values.brief = brief
   if (input.story) {
     values.story = story
@@ -382,7 +484,12 @@ export async function patchVideoProject(
   if (input.prompt !== undefined) {
     values.prompt = input.prompt
     values.promptManual = true
-    if (state.row.prompt === null) values.promptBasedOn = fp.script
+    // Prompt tự viết khi chưa có: gốc là dấu prompt hiện tại (theo brief / cốt truyện / kịch bản / nhân vật sau lượt lưu này).
+    if (state.row.prompt === null) {
+      const links = (values.characterLinks as VideoCharacterLinks | undefined) ?? state.links
+      const ctx = await contextOf(deps.db, brief, links)
+      values.promptBasedOn = stateOf({ ...state.row, ...values, brief, story, script, characterLinks: links }, ctx).fp.prompt
+    }
   }
   return writeRow(deps, state.row, values)
 }
@@ -395,6 +502,40 @@ function strictScript(brief: BriefDraft, script: ScriptDraft): ScriptDraft {
 }
 
 /**
+ * Story 10.4: duyệt bước nhân vật. Cần brief, cốt truyện, kịch bản đã duyệt, không bước nào "đã đổi"; mỗi vai của dàn vai
+ * gắn một nhân vật còn tồn tại và có chân dung chính `ready` (thiếu → 400 path `characterLinks.<vai>`). Dàn vai rỗng →
+ * duyệt ngay. Link thừa bị bỏ. Duyệt lần đầu đặt `characters_based_on`.
+ */
+function approveCharacters(state: ProjectState): ProjectValues {
+  if (!state.approved.story) throw invalid(['story'], 'Duyệt cốt truyện trước')
+  if (state.stale.story) throw invalid(['story'], 'Brief đã đổi — Viết lại hoặc Giữ nguyên cốt truyện trước')
+  if (!state.approved.script) throw invalid(['script'], 'Duyệt kịch bản trước')
+  if (state.stale.script) throw invalid(['script'], 'Cốt truyện đã đổi — Viết lại hoặc Giữ nguyên kịch bản trước')
+  if (state.stale.characters) throw invalid(['characterLinks'], 'Cốt truyện đã đổi — gắn lại hoặc Giữ nguyên nhân vật trước')
+  const cast = state.story?.cast ?? []
+  const problems = cast.flatMap((c) => {
+    const id = state.links[c.key]
+    const name = c.name.trim() || c.key
+    const character = id ? state.ctx.characters.get(id) : undefined
+    const message = !id
+      ? `Gắn nhân vật cho «${name}»`
+      : !character
+        ? `Nhân vật của «${name}» đã bị xoá — chọn lại`
+        : !character.front || !state.ctx.images.has(character.front)
+          ? `Nhân vật của «${name}» chưa có chân dung chính`
+          : null
+    return message ? [{ path: ['characterLinks', c.key], message }] : []
+  })
+  if (problems.length) throw invalidMany(problems)
+  const links = castLinks(state.links, state.story)
+  return {
+    characterLinks: links,
+    charactersBasedOn: state.row.charactersBasedOn ?? state.fp.story,
+    approvals: { ...state.approvals, characters: charactersFingerprint(state.fp.story, links, state.ctx.characters) },
+  }
+}
+
+/**
  * Duyệt một bước. Kiểm theo thứ tự: các bước trước đã duyệt và không "đã đổi" → bước này parse chặt → (kịch bản) chuẩn
  * hoá rồi không còn lỗi chặn. Sai → 400 `VALIDATION_FAILED` có path / câu. Đúng → lưu bản đã chuẩn hoá + dấu hiện tại.
  */
@@ -402,6 +543,7 @@ export async function approveVideoProject(deps: ProjectDeps, id: string, input: 
   const state = await loadState(deps.db, id, input.revision)
   const { step } = input
   if (step !== 'brief' && !state.approved.brief) throw invalid(['brief'], 'Duyệt brief trước')
+  if (step === 'characters') return writeRow(deps, state.row, approveCharacters(state))
   if (step === 'script') {
     if (!state.approved.story) throw invalid(['story'], 'Duyệt cốt truyện trước')
     if (state.stale.story) throw invalid(['story'], 'Brief đã đổi — Viết lại hoặc Giữ nguyên cốt truyện trước')
@@ -410,6 +552,8 @@ export async function approveVideoProject(deps: ProjectDeps, id: string, input: 
   if (step === 'brief') {
     const parsed = VideoBrief.safeParse(state.brief)
     if (!parsed.success) throw stepInvalid('brief', parsed.error)
+    // Story 10.4: bộ ảnh sản phẩm đã bị xoá → chọn lại trước khi duyệt.
+    if (parsed.data.productSetId && !state.ctx.productSet) throw invalid(['productSetId'], 'Bộ ảnh sản phẩm đã bị xoá — chọn bộ khác')
     brief = VideoBriefDraft.parse(parsed.data)
   } else if (step === 'story') {
     if (!state.story) throw invalid(['story'], 'Chưa có cốt truyện')
@@ -442,9 +586,12 @@ export async function keepVideoProject(deps: ProjectDeps, id: string, input: Kee
     case 'script':
       if (!state.script) throw invalid(['script'], 'Chưa có kịch bản')
       return writeRow(deps, state.row, { scriptBasedOn: state.fp.story })
+    case 'characters':
+      if (!state.story) throw invalid(['story'], 'Chưa có cốt truyện')
+      return writeRow(deps, state.row, { charactersBasedOn: state.fp.story })
     default:
       if (state.row.prompt === null) throw invalid(['prompt'], 'Chưa có prompt')
-      return writeRow(deps, state.row, { promptBasedOn: state.fp.script })
+      return writeRow(deps, state.row, { promptBasedOn: state.fp.prompt })
   }
 }
 
@@ -565,6 +712,16 @@ export async function writeProjectScript(deps: ProjectAiDeps, id: string, input:
   })
 }
 
+/** Story 10.4: vai đã gắn nhân vật → mô tả / giọng của nhân vật (tên giữ tên vai); vai chưa gắn giữ như cốt truyện. */
+function castForPrompt(state: ProjectState, cast: readonly VideoCastMember[]): VideoCastMember[] {
+  return cast.map((c) => {
+    const id = state.links[c.key]
+    const character = id ? state.ctx.characters.get(id) : undefined
+    if (!character) return c
+    return { ...c, look: character.look.trim() || c.look, voice: character.voice.trim() || c.voice }
+  })
+}
+
 /**
  * "Ghép từ kịch bản" (`studio_prompt`): kịch bản đã duyệt + dàn vai → model chữ dịch từng cảnh + mô tả từng vai sang tiếng
  * Anh (không thấy lời) → server ghép prompt Muse. Số cảnh / số vai lệch → 502. Ghi prompt, `prompt_based_on` = dấu kịch
@@ -574,11 +731,14 @@ export async function writeProjectPrompt(deps: ProjectAiDeps, id: string, input:
   const state = await loadState(deps.db, id, input.revision)
   if (!state.approved.script) throw invalid(['script'], 'Duyệt kịch bản trước khi ghép prompt')
   if (state.stale.script) throw invalid(['script'], 'Cốt truyện đã đổi — Viết lại hoặc Giữ nguyên kịch bản trước')
+  if (!state.approved.characters) throw invalid(['characterLinks'], 'Duyệt nhân vật trước khi ghép prompt')
+  if (state.stale.characters) throw invalid(['characterLinks'], 'Cốt truyện đã đổi — gắn lại hoặc Giữ nguyên nhân vật trước')
   const brief = approvedBrief(state)
-  const cast = VideoStory.parse(state.story).cast
+  const cast = castForPrompt(state, VideoStory.parse(state.story).cast)
   const script = VideoScript.parse(state.script)
   const brand = videoBrandOf(await commonBrandProfile(deps.db, brief.pageIds))
-  const prompt = buildVideoScenesPrompt({ brief, script, cast, brand })
+  const images = state.museImages
+  const prompt = buildVideoScenesPrompt({ brief, script, cast, brand, images })
   const res = await generateText(deps, {
     feature: 'studio_prompt',
     instructions: prompt.instructions,
@@ -590,8 +750,8 @@ export async function writeProjectPrompt(deps: ProjectAiDeps, id: string, input:
   const scenes = parseVideoScenesOutput(res.text, script.scenes.length, cast.length)
   if (!scenes) throw aiEmpty('ghép được prompt')
   return writeRow({ db: deps.db, now: deps.now }, state.row, {
-    prompt: assembleMusePrompt({ brief, script, cast, scenes }),
-    promptBasedOn: state.fp.script,
+    prompt: assembleMusePrompt({ brief, script, cast, scenes, images }),
+    promptBasedOn: state.fp.prompt,
     promptManual: false,
   })
 }
@@ -601,13 +761,14 @@ export async function writeProjectPrompt(deps: ProjectAiDeps, id: string, input:
 const projectInvalid = (message: string) => invalid(['projectId'], message)
 
 /**
- * "Tạo nhanh 1 lần": cần kịch bản đã duyệt (không "đã đổi"), prompt có và không "đã đổi"; không thì 400 path `projectId`.
- * Server lấy prompt, brief, kịch bản, khung hình, thời lượng, ảnh tham khảo (theo `brief.references`) từ dự án rồi đi đúng
+ * "Tạo nhanh 1 lần": cần kịch bản + nhân vật đã duyệt (không "đã đổi"), prompt có và không "đã đổi"; không thì 400 path
+ * `projectId`. Server lấy prompt, brief, kịch bản, khung hình, thời lượng, ảnh gửi Muse (`museImages`, Story 10.4) rồi đi đúng
  * luồng `createVideoJob` (kiểm ảnh, phiên Muse, số video đang chạy); job lưu `project_id`.
  */
 export async function createProjectVideoJob(deps: StudioDeps, projectId: string): Promise<VideoJobDto> {
-  const state = stateOf(await loadRow(deps.db, projectId))
+  const state = await stateOfRow(deps.db, await loadRow(deps.db, projectId))
   if (!state.approved.script || state.stale.script) throw projectInvalid('Duyệt kịch bản trước khi tạo video')
+  if (!state.approved.characters || state.stale.characters) throw projectInvalid('Duyệt nhân vật trước khi tạo video')
   const prompt = state.row.prompt?.trim() ?? ''
   if (!prompt) throw projectInvalid('Chưa có prompt — bấm "Ghép từ kịch bản"')
   if (state.stale.prompt) throw projectInvalid('Kịch bản đã đổi sau lần ghép prompt — Ghép lại hoặc Giữ nguyên')
@@ -623,7 +784,7 @@ export async function createProjectVideoJob(deps: StudioDeps, projectId: string)
       prompt,
       aspect: brief.data.aspect,
       durationSec: brief.data.durationSec,
-      referenceAssetIds: brief.data.references.map((r) => r.assetId),
+      referenceAssetIds: state.museImages.map((m) => m.assetId),
       brief: brief.data,
       script: script.data,
     },

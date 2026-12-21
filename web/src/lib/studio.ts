@@ -5,6 +5,8 @@
 // Story 10.3: trình hướng dẫn 10.2 (nháp `sessionStorage`) thay bằng dự án lưu trên server — màn dự án ở
 // `studio-project.ts`. Khoá nháp cũ `ottm.studio.draft` bị xoá khi tải màn. "Tự viết prompt" giữ biến thể job cũ.
 // Phần thuần (nhãn, polling, URL tải, body, tên dự án của job) tách khỏi hook để test được (studio.test.ts).
+// Story 10.4: ảnh tham khảo của dự án chỉ còn vai trò sản phẩm / phong cách (nhân vật lấy từ thư viện ở bước 3); video
+// tạo từ dự án gửi ảnh `museImages` (khác `brief.references`) → "Tạo lại" bỏ brief / kịch bản khi ảnh không khớp.
 import {
   StudioStatusResponse,
   VIDEO_ASPECT_LABEL,
@@ -48,6 +50,8 @@ export const DURATION_OPTIONS: { id: `${VideoDuration}`; label: string }[] = VID
 export const FORMAT_OPTIONS = VIDEO_FORMATS.map((f) => ({ value: f, label: VIDEO_FORMAT_LABEL[f] }))
 export const VOICE_OPTIONS: { id: VideoVoice; label: string }[] = VIDEO_VOICES.map((id) => ({ id, label: VIDEO_VOICE_LABEL[id] }))
 export const ROLE_OPTIONS = VIDEO_REFERENCE_ROLES.map((r) => ({ value: r, label: VIDEO_REFERENCE_ROLE_LABEL[r] }))
+/** Story 10.4: vai trò ảnh "khác" của brief dự án — nhân vật dùng thư viện ở bước 3. */
+export const PROJECT_ROLE_OPTIONS = ROLE_OPTIONS.filter((o) => o.value !== 'character')
 
 export const JOB_STATUS_LABEL: Record<VideoJobStatus, string> = {
   queued: 'Đang chờ',
@@ -167,16 +171,23 @@ export function manualJobBody(draft: ManualDraft): CreateVideoJobRequest {
 
 /* ---------- Thư viện ---------- */
 
-/** "Tạo lại": gửi lại đúng prompt + ảnh + brief + kịch bản của video cũ (biến thể cũ, không gắn dự án). */
+/**
+ * "Tạo lại": gửi lại đúng prompt + ảnh + brief + kịch bản của video cũ (biến thể cũ, không gắn dự án). Story 10.4: video
+ * từ dự án gửi ảnh Muse (bộ sản phẩm + chân dung) khác `brief.references` — server đòi ảnh khớp brief, nên khi không khớp
+ * thì bỏ brief / kịch bản (giữ prompt + ảnh).
+ */
 export function recreateJobBody(job: VideoJobDto): CreateVideoJobRequest {
+  const ids = job.references.map((r) => r.assetId)
+  const briefRefs = job.brief?.references.map((r) => r.assetId) ?? []
+  const brief = job.brief && briefRefs.length === ids.length && briefRefs.every((id, i) => id === ids[i]) ? job.brief : null
   return {
     ...(job.idea ? { idea: job.idea } : {}),
     prompt: job.prompt,
     aspect: job.aspect,
     durationSec: job.durationSec,
-    referenceAssetIds: job.references.map((r) => r.assetId),
-    ...(job.brief ? { brief: job.brief } : {}),
-    ...(job.brief && job.script ? { script: job.script } : {}),
+    referenceAssetIds: ids,
+    ...(brief ? { brief } : {}),
+    ...(brief && job.script ? { script: job.script } : {}),
   }
 }
 

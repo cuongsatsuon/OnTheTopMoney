@@ -20,19 +20,22 @@
 //   hồ sơ thương hiệu chung của `pageIds` (không chung → bỏ màu).
 // - Story 6.8: prompt là brief ý tưởng bài — mô tả + ý tưởng (`topic`) + tóm ý caption, theo kiểu ảnh (`imageMode`, mặc
 //   định `ad`: ảnh quảng cáo được có chữ tiếng Việt ngắn; `clean`: ảnh chụp sạch). Luồng job / giá không đổi.
+// - Story 10.4: `requestPromptImages` — ô ảnh từ prompt dựng sẵn của module khác (Xưởng video: chân dung / góc nhân vật),
+//   cùng kiểm trước + cùng transaction ghi ô + enqueue như trên; payload job thêm `size` (có thì dùng, không thì như cũ).
+//   Bên gọi ghi thêm dữ liệu của mình trong CÙNG transaction qua `onWrite` (lỗi → không ô nào, không job nào).
 // `ai` không chạm `media_assets` (gateway chỉ trả bytes + ghi `ai_usage`). Không log prompt / mô tả.
 import {
   IMAGE_GENERATE_COUNT,
   IMAGE_PENDING_MS,
+  ImageSize,
   type ErrorCode,
   type GeneratedImageDto,
   type ImageErrorCode,
-  type ImageSize,
   type ParsedGenerateImagesRequest,
 } from '@ottm/shared'
 import { and, eq, inArray, lt } from 'drizzle-orm'
 import type { MediaStores } from '../../adapters/media/index.ts'
-import { bossDbFor, type Db, type DbExecutor } from '../../platform/db/index.ts'
+import { bossDbFor, type Db, type DbExecutor, type Tx } from '../../platform/db/index.ts'
 import { AppError } from '../../platform/errors/index.ts'
 import type { JobSender } from '../../platform/jobs/index.ts'
 import {
@@ -82,6 +85,62 @@ export const REFERENCE_VALIDATION = {
   notReady: 'Ảnh tham khảo chưa sẵn sàng',
 } as const
 
+/** Kiểm trước khi ghi ô ảnh AI: kho media, khoá OpenAI, hạn mức (dùng chung cho mọi lối tạo ảnh). */
+async function assertCanGenerate(deps: RequestImagesDeps): Promise<void> {
+  if (!deps.media.configured) throw new AppError('MEDIA_NOT_CONFIGURED', 500, { message: 'CLOUDINARY_URL chưa đặt' })
+  await getUsableOpenAiKey(deps)
+  const budget = await getBudgetSummary({ db: deps.db, ...(deps.now ? { now: deps.now } : {}) })
+  if (budget.state === 'blocked') {
+    throw new AppError('AI_BUDGET_EXCEEDED', 402, { details: { month: budget.month, limitVnd: budget.limitVnd, spentVnd: budget.spentVnd, remainingVnd: 0 } })
+  }
+}
+
+/** Khoá dòng ảnh tham khảo tới hết transaction (cron dọn / xoá theo yêu cầu không xoá chen giữa lúc kiểm và lúc ghi ô). */
+async function lockReference(tx: DbExecutor, referenceId: string): Promise<void> {
+  const [ref] = await tx.select({ status: mediaAssets.status }).from(mediaAssets).where(eq(mediaAssets.id, referenceId)).for('key share')
+  if (!ref || ref.status !== 'ready') {
+    const message = ref ? REFERENCE_VALIDATION.notReady : REFERENCE_VALIDATION.missing
+    throw new AppError('VALIDATION_FAILED', 400, { message, details: [{ path: ['referenceId'], message }] })
+  }
+}
+
+/** Ô ảnh từ prompt dựng sẵn (Story 10.4). */
+export interface PromptImagesInput {
+  /** Prompt hoàn chỉnh (tiếng Anh) — lưu ở `media_assets.prompt`. */
+  prompt: string
+  /** Ảnh tham khảo (Images API edits); phải `ready`. */
+  referenceId?: string | null | undefined
+  count: number
+  /** Kích thước ảnh — đi theo payload job (không theo Cài đặt). */
+  size: ImageSize
+}
+
+/**
+ * Story 10.4: ghi `count` ô `media_assets(source=ai, status=pending, prompt, reference_asset_id)` + enqueue
+ * `content.image.generate {mediaAssetId, size}` trong CÙNG transaction; `onWrite(tx, ids)` cho bên gọi ghi dữ liệu của
+ * mình trong transaction đó (ném → không ô nào, không job nào). Kiểm trước như `requestImageGeneration`. Chi phí tính
+ * `image_generate`. Trả id các ô theo thứ tự.
+ */
+export async function requestPromptImages(
+  deps: RequestImagesDeps,
+  input: PromptImagesInput,
+  onWrite?: (tx: Tx, ids: string[]) => Promise<void>,
+): Promise<string[]> {
+  await assertCanGenerate(deps)
+  const referenceId = input.referenceId ?? null
+  return deps.db.transaction(async (tx) => {
+    if (referenceId) await lockReference(tx, referenceId)
+    const rows = await tx
+      .insert(mediaAssets)
+      .values(Array.from({ length: input.count }, () => ({ source: 'ai', status: 'pending', prompt: input.prompt, referenceAssetId: referenceId })))
+      .returning({ id: mediaAssets.id })
+    for (const row of rows) await deps.jobs.send('content.image.generate', { mediaAssetId: row.id, size: input.size }, { db: bossDbFor(tx) })
+    const ids = rows.map((r) => r.id)
+    await onWrite?.(tx, ids)
+    return ids
+  })
+}
+
 /**
  * Yêu cầu một bộ `IMAGE_GENERATE_COUNT` ảnh. Chặn trước khi ghi (không ô nào, không job nào): kho media chưa cấu hình
  * (ảnh sinh ra không có chỗ lưu) → `MEDIA_NOT_CONFIGURED`; khoá OpenAI thiếu / hỏng → mã khoá; hạn mức đã hết →
@@ -89,12 +148,7 @@ export const REFERENCE_VALIDATION = {
  * Hạn mức còn nhưng không đủ cả 4 ảnh → các job sau tự `failed IMAGE_FAILED`.
  */
 export async function requestImageGeneration(deps: RequestImagesDeps, input: ParsedGenerateImagesRequest): Promise<GeneratedImageDto[]> {
-  if (!deps.media.configured) throw new AppError('MEDIA_NOT_CONFIGURED', 500, { message: 'CLOUDINARY_URL chưa đặt' })
-  await getUsableOpenAiKey(deps)
-  const budget = await getBudgetSummary({ db: deps.db, ...(deps.now ? { now: deps.now } : {}) })
-  if (budget.state === 'blocked') {
-    throw new AppError('AI_BUDGET_EXCEEDED', 402, { details: { month: budget.month, limitVnd: budget.limitVnd, spentVnd: budget.spentVnd, remainingVnd: 0 } })
-  }
+  await assertCanGenerate(deps)
   const referenceId = input.referenceId ?? null
   // Story 6.7: mục đích theo mục tiêu bài + tông màu của hồ sơ thương hiệu chung (nếu các trang đích cùng một hồ sơ).
   const brandColors = (await commonBrandProfile(deps.db, input.pageIds))?.colors
@@ -104,14 +158,7 @@ export async function requestImageGeneration(deps: RequestImagesDeps, input: Par
     : buildImagePrompt({ description: input.prompt, style: input.style, ...brief })
   const now = deps.now?.() ?? new Date()
   return deps.db.transaction(async (tx) => {
-    if (referenceId) {
-      // Khoá dòng ảnh tham khảo tới hết transaction: cron dọn / xoá theo yêu cầu không xoá chen giữa lúc kiểm và lúc ghi ô.
-      const [ref] = await tx.select({ status: mediaAssets.status }).from(mediaAssets).where(eq(mediaAssets.id, referenceId)).for('key share')
-      if (!ref || ref.status !== 'ready') {
-        const message = ref ? REFERENCE_VALIDATION.notReady : REFERENCE_VALIDATION.missing
-        throw new AppError('VALIDATION_FAILED', 400, { message, details: [{ path: ['referenceId'], message }] })
-      }
-    }
+    if (referenceId) await lockReference(tx, referenceId)
     const rows = await tx
       .insert(mediaAssets)
       .values(Array.from({ length: IMAGE_GENERATE_COUNT }, () => ({ source: 'ai', status: 'pending', prompt, referenceAssetId: referenceId })))
@@ -171,7 +218,7 @@ async function markFailed(deps: Pick<ImageGenerateDeps, 'db' | 'events' | 'log'>
 export async function generateImageAsset(
   deps: ImageGenerateDeps,
   id: string,
-  opts: { finalAttempt: boolean; signal?: AbortSignal | undefined; autoApprove?: boolean },
+  opts: { finalAttempt: boolean; signal?: AbortSignal | undefined; autoApprove?: boolean; size?: ImageSize | undefined },
 ): Promise<ImageGenerateOutcome> {
   const [row] = await deps.db
     .select({ status: mediaAssets.status, prompt: mediaAssets.prompt, referenceAssetId: mediaAssets.referenceAssetId })
@@ -194,7 +241,8 @@ export async function generateImageAsset(
     references = [loaded.image]
   }
 
-  const size = postImageSize((await getOpenAiPrefs(deps.db)).imageSize)
+  // Story 10.4: payload có `size` (ảnh nhân vật) → dùng đúng cỡ đó; không có → theo Cài đặt như ảnh bài.
+  const size = opts.size ?? postImageSize((await getOpenAiPrefs(deps.db)).imageSize)
   const slot = await slotOfAsset(deps.db, id)
   let image: Buffer
   try {
@@ -251,19 +299,20 @@ export async function generateImageAsset(
   return 'ready'
 }
 
-export function parseImageGenerateJobData(data: unknown): { mediaAssetId: string; autoApprove: boolean } {
-  const d = data as { mediaAssetId?: unknown; autoApprove?: unknown } | null
+export function parseImageGenerateJobData(data: unknown): { mediaAssetId: string; autoApprove: boolean; size: ImageSize | undefined } {
+  const d = data as { mediaAssetId?: unknown; autoApprove?: unknown; size?: unknown } | null
   const id = d?.mediaAssetId
   if (typeof id !== 'string' || id === '') throw new Error('content.image.generate: thiếu mediaAssetId')
-  return { mediaAssetId: id, autoApprove: d?.autoApprove === true }
+  const size = ImageSize.safeParse(d?.size)
+  return { mediaAssetId: id, autoApprove: d?.autoApprove === true, size: size.success ? size.data : undefined }
 }
 
 export async function handleImageGenerateJob(
   deps: ImageGenerateDeps,
   job: { data: unknown; retryCount: number; retryLimit: number; signal?: AbortSignal | undefined },
 ): Promise<ImageGenerateOutcome> {
-  const { mediaAssetId, autoApprove } = parseImageGenerateJobData(job.data)
-  return generateImageAsset(deps, mediaAssetId, { finalAttempt: job.retryCount >= job.retryLimit, signal: job.signal, autoApprove })
+  const { mediaAssetId, autoApprove, size } = parseImageGenerateJobData(job.data)
+  return generateImageAsset(deps, mediaAssetId, { finalAttempt: job.retryCount >= job.retryLimit, signal: job.signal, autoApprove, size })
 }
 
 /**

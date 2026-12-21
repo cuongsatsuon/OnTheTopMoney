@@ -2,7 +2,7 @@
 title: 'Story 10.4 — Thư viện nhân vật (5 góc + mô tả cố định) và bộ ảnh sản phẩm thật; bước 3 "Nhân vật" của dự án video'
 type: 'feature'
 created: '2026-12-21'
-status: 'approved'
+status: 'done'
 route: 'dispatch'
 baseline_commit: 'f79f34a'
 context:
@@ -251,13 +251,13 @@ context:
 ## Tasks & Acceptance
 
 **Execution:**
-- [ ] Shared: hợp đồng, `pickMuseImages`.
-- [ ] Content: `requestPromptImages` + `size` payload + test.
-- [ ] AI: prompt chân dung / góc; `assembleMusePrompt` theo `museImages` + test.
-- [ ] Server: migration, thư viện (route + service), bước `characters`, dấu prompt, job theo dự án, `studioKeptImageIds` + test.
-- [ ] Web: màn thư viện, màn nhân vật, bước 1 bộ sản phẩm, bước 3, dải ảnh Muse + test helper.
-- [ ] `deferred-work.md`: ghi việc còn lại (10.5 cần ảnh tham khảo nhiều ảnh — `media_assets.reference_asset_id` chỉ một ảnh).
-- [ ] `sprint-status.yaml`: `10-4-thư-viện-nhân-vật-sản-phẩm` → done.
+- [x] Shared: hợp đồng, `pickMuseImages`.
+- [x] Content: `requestPromptImages` + `size` payload + test.
+- [x] AI: prompt chân dung / góc; `assembleMusePrompt` theo `museImages` + test.
+- [x] Server: migration, thư viện (route + service), bước `characters`, dấu prompt, job theo dự án, `studioKeptImageIds` + test.
+- [x] Web: màn thư viện, màn nhân vật, bước 1 bộ sản phẩm, bước 3, dải ảnh Muse + test helper.
+- [x] `deferred-work.md`: ghi việc còn lại (10.5 cần ảnh tham khảo nhiều ảnh — `media_assets.reference_asset_id` chỉ một ảnh).
+- [x] `sprint-status.yaml`: `10-4-thư-viện-nhân-vật-sản-phẩm` → done.
 
 **Acceptance Criteria:**
 - Given nhân vật mới có mô tả, when AI tạo 4 chân dung → chọn 1 → Tạo cả 4 góc, then có đủ 5 ảnh cùng một người, từng góc tạo lại được, và nhân vật dùng được ở mọi dự án.
@@ -286,3 +286,74 @@ context:
 - Thư viện → Nhân vật mới → AI tạo 4 chân dung → chọn → Tạo cả 4 góc. Xem 5 ảnh có cùng một người không.
 - Tạo bộ ảnh sản phẩm 3 góc.
 - Dự án → bước 1 chọn bộ → bước 3 gắn nhân vật → duyệt → bước 5 xem dải ảnh Muse → ghép prompt → Tạo nhanh. So khuôn mặt / sản phẩm trong video với ảnh.
+
+## Implementation Notes
+
+Những quyết định spec không quy định sẵn:
+
+- **Dấu brief giữ nguyên cho dự án 10.3:** `productSetId: null` không đưa vào dấu brief (`briefForFingerprint`), nên thêm trường mới không làm mọi dự án cũ mất duyệt. Có test: brief thiếu `productSetId` vẫn đọc được và vẫn "đã duyệt".
+- **Ghi ảnh AI cùng transaction:** `content.requestPromptImages(deps, input, onWrite?)` gọi hook `onWrite(tx, ids)` trong cùng transaction với ô + job. Thư viện dùng hook này để `UPDATE … WHERE revision`; lệch revision → 409 và không còn ô hay job nào. Chân dung: một lần gọi, `count = 4`. "Tạo cả 4 góc": mỗi góc một transaction (ô + job + góc), `revision` tăng theo từng góc. Nếu có lượt ghi khác xen giữa thì trả 409, các góc đã ghi trước vẫn giữ (đã ghi vào `deferred-work.md`).
+- **Kiểm ảnh gắn vào góc:** chỉ kiểm góc đổi giá trị, nên lưu tự động gửi lại ô `pending` của chính góc đó không lỗi.
+  - Ảnh tải lên → cần `consent_at` hoặc `consent: true` cùng lượt.
+  - Ảnh AI → chỉ nhận ở góc `front` và phải nằm trong `candidates`. Ảnh AI của góc phụ chỉ do route `angles` ghi thẳng, nên ảnh AI "lạ" gắn vào góc phụ bị 400.
+  - Kiểm qua `lockUploadedImage` (khoá `FOR KEY SHARE`).
+- **Câu lỗi:**
+  - Mô tả trống khi bấm tạo chân dung: 400 path `look` "Nhập mô tả nhận dạng trước khi tạo chân dung".
+  - Bộ ảnh mất mặt trước khi sửa: 400 path `images.front`.
+  - Đủ 50 bộ: "Tối đa 50 bộ ảnh sản phẩm — xoá bớt" (path `''`, như nhân vật). Trần 50 giữ bằng advisory lock + đếm trong transaction.
+- **Duyệt bước nhân vật**, câu theo vai (path `characterLinks.<vai>`):
+  - Chưa gắn: "Gắn nhân vật cho «tên»".
+  - Nhân vật đã xoá: "Nhân vật của «tên» đã bị xoá — chọn lại".
+  - Chưa có chân dung `ready`: "Nhân vật của «tên» chưa có chân dung chính".
+  - Bước nhân vật "đã đổi": 400 path `characterLinks`; người dùng bấm Giữ nguyên trước.
+- **Gắn nhân vật qua `PATCH`:** gắn link không còn tồn tại → 400 path `characterLinks.<vai>` "Nhân vật không còn — chọn lại". Link của vai không còn trong dàn vai bị bỏ ngay khi lưu.
+- **Bộ sản phẩm trống:** khi brief không chọn bộ, các ô "sản phẩm" của `pickMuseImages` lấy lần lượt ảnh `product` của brief (như 10.3). Nhãn ảnh tiếng Việt:
+  - "Sản phẩm — mặt trước / cận nhãn / mặt bên", "Sản phẩm"
+  - "«tên» — chân dung"
+  - "Phong cách"
+  - "Nhân vật (ảnh brief)"
+- **Video từ dự án gửi `museImages`**, khác `brief.references`. `createVideoJob` bỏ bước so ảnh với brief khi có `projectId`. Ở web, "Tạo lại" (`recreateJobBody`) bỏ brief + kịch bản khi ảnh của job không khớp `brief.references`; nếu không bỏ, server sẽ trả 400.
+- **Prompt tự viết khi chưa có prompt:** `prompt_based_on` = dấu prompt (`{script, characters, images}`) sau lượt lưu đó, không còn là dấu kịch bản. "Giữ nguyên" prompt cũng đặt theo dấu prompt.
+- **`usedBy`:**
+  - Nhân vật: đếm qua `jsonb_each_text(character_links)`, có kiểm `jsonb_typeof`.
+  - Bộ sản phẩm: đếm qua `brief->>'productSetId'`.
+- **`studioKeptImageIds`** gộp:
+  - ảnh tham khảo của job đang chờ / đang tạo
+  - `brief.references` của mọi dự án
+  - góc + phương án của mọi nhân vật
+  - ảnh bộ sản phẩm
+
+  Chỉ trả uuid hợp lệ (jsonb hỏng → bỏ, không lỗi SQL ở `notInArray`). Ô góc AI tham chiếu chân dung qua `reference_asset_id` nên cron dọn của `content` vốn đã giữ.
+- **Route ảnh AI** (`/portraits`, `/angles`) chỉ đăng ký khi app có `jobs`, như `/media-assets/generate`. CRUD thư viện luôn có.
+- **Danh sách dự án:** "bước xa nhất" hiện "Nhân vật" khi dự án đã từng duyệt bước nhân vật và chưa có prompt.
+- **Web — màn nhân vật:**
+  - Lưu tự động tên / mô tả / giọng; mọi thao tác ảnh lưu nốt phần chờ trước rồi gửi `revision` mới nhất.
+  - "Tải ảnh người thật" mở khi tick ô đồng ý (`VIDEO_CONSENT_TEXT`), hoặc khi nhân vật đã có đồng ý. "Tải lên" ở góc phụ chỉ mở khi nhân vật đã có đồng ý.
+  - Nút "Nhân vật mới" ở thư viện tạo nhân vật tên "Nhân vật mới" (mô tả trống) rồi mở màn nhân vật.
+- **Web — bước 1:** ảnh brief cũ có vai trò "Nhân vật" vẫn hiện được (select giữ lựa chọn cũ), kèm ghi chú "Dùng thư viện nhân vật ở bước 3". Ảnh mới chỉ chọn được Sản phẩm / Phong cách.
+- **Web — bước 3 "Nhân vật":** băng vàng chỉ có "Giữ nguyên", không có "Viết lại" (bước này không có AI viết).
+- **Web — "Tạo nhân vật từ vai này":** lấy tên / mô tả / giọng của vai (cắt theo trần thư viện), gắn vào vai rồi mở màn nhân vật với `?du-an=`.
+
+**Kết quả lệnh:**
+- `npm run db:generate -w server` → một migration `server/drizzle/0051_closed_drax.sql`. Nội dung: 2 bảng `studio_characters`, `studio_product_sets` + index `updated_at`, 2 cột `video_projects.character_links` / `characters_based_on`.
+- `npm run check` → thoát 0.
+  - typecheck + lint: chỉ còn cảnh báo có sẵn ở `ui.tsx`, `BrandProfileForm.tsx`, `PageDetail.tsx`.
+  - depcruise: không vi phạm (267 module).
+  - server: 87 file / 1800 test đạt.
+  - web: 27 file / 392 test đạt.
+
+## Spec Change Log
+
+### Lượt 1 (review gọn + xem trên bản dev)
+
+| Phát hiện | Mức | Xử lý |
+|-----------|-----|-------|
+| Sửa / xoá nhân vật hoặc bộ ảnh sản phẩm rồi quay lại dự án: cache dự án (`staleTime: Infinity`) không bị đánh dấu cũ → bước 3 vẫn "Đã duyệt", không có băng "đã đổi", nút Tạo nhanh vẫn bật (server trả 400) | trung bình | **Sửa** — `web/src/lib/studio-library.ts` `invalidateStudioLibrary` đánh dấu cũ thêm `['studio','project']` ở mọi lần sửa / xoá nhân vật / bộ ảnh (cả `StudioCharacter.setDto`) |
+| Lượt hỏi lại trạng thái ảnh gửi trước một lần lưu có thể về sau → `dtoRef` lùi `revision` → lần lưu kế 409 giả, mất phần vừa gõ | thấp | **Sửa** — `StudioCharacter.tsx` bỏ dữ liệu có `revision` nhỏ hơn bản đang giữ |
+| `usedBy` đếm link thừa; ảnh AI góc phụ gắn lại bị chặn; nhân vật mồ côi khi gắn lỗi; cron dọn không kiểm lại `keep` | thấp | Để sau (`deferred-work.md`) |
+| Route owner-auth + rate-limit; đồng ý ảnh thật ở mọi góc; bộ sản phẩm chỉ nhận ảnh tải lên; `requestPromptImages` (cùng transaction, khoá ảnh tham khảo, `size`); phương án ≤ 8; `studioKeptImageIds`; dấu bước nhân vật chứa `revision`; `pickMuseImages`; ghép prompt; dự án 10.3 cũ không mất duyệt; `createVideoJob` / Tạo lại | — | Đã kiểm, không có lỗi |
+
+Xem trên bản dev (1024px, không có Cloudinary / khoá OpenAI): thư viện (2 tab, nhân vật mới), màn nhân vật (ô đồng ý, nút AI khoá khi chưa có mô tả / AI khoá), dự án cũ → duyệt lại cốt truyện / kịch bản → bước 3 hiện vai "Lan" → Duyệt khi chưa gắn báo "Gắn nhân vật cho «Lan»" → "Tạo nhân vật từ vai này" điền sẵn tên / mô tả, mở màn nhân vật có "← Quay lại dự án" → quay lại thấy đã gắn, báo "chưa có chân dung chính"; bước 1 có ô "Bộ ảnh sản phẩm". Tải ảnh trả 500 vì bản dev chưa cấu hình Cloudinary (đúng như mong đợi); phần ảnh / AI / Muse chưa thử được.
+
+
+Kiểm sau sửa: `npm run check` thoát 0 (depcruise sạch 267 module; server 87 tệp / 1800 test; web 27 tệp / 392 test; lint chỉ còn cảnh báo cũ).

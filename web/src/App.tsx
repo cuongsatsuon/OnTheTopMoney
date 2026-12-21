@@ -24,6 +24,8 @@ const PagesGroups = lazy(() => import('./screens/PagesGroups'))
 const Settings = lazy(() => import('./screens/Settings'))
 const VideoProject = lazy(() => import('./screens/VideoProject'))
 const VideoStudio = lazy(() => import('./screens/VideoStudio'))
+const StudioLibrary = lazy(() => import('./screens/StudioLibrary'))
+const StudioCharacter = lazy(() => import('./screens/StudioCharacter'))
 const Welcome = lazy(() => import('./screens/Welcome'))
 
 export default function App() {
@@ -48,6 +50,8 @@ export default function App() {
                   <Route path="hieu-suat" element={<Analytics />} />
                   <Route path="xuong-video" element={<VideoStudio />} />
                   <Route path="xuong-video/du-an/:id" element={<VideoProject />} />
+                  <Route path="xuong-video/thu-vien" element={<StudioLibrary />} />
+                  <Route path="xuong-video/nhan-vat/:id" element={<StudioCharacter />} />
                   <Route path="trang-nhom" element={<PagesGroups />} />
                   <Route path="trang-nhom/trang/:id" element={<PageDetail />} />
                   <Route path="trang-nhom/nhom/:id" element={<GroupDetail />} />

@@ -123,3 +123,13 @@ export {
   videoStoryOutputSchema,
   type VideoStoryContext,
 } from './video-story.ts'
+// Story 10.4: ảnh nhân vật thư viện Xưởng video — chân dung chính + góc phụ từ chân dung (thuần, không gọi model chữ).
+export {
+  CHARACTER_DEFAULT_ETHNICITY,
+  CHARACTER_IMAGE_SIZE,
+  CHARACTER_PORTRAIT_OPENING,
+  CHARACTER_SAME_PERSON,
+  CHARACTER_STUDIO_RULES,
+  buildCharacterAnglePrompt,
+  buildCharacterPortraitPrompt,
+} from './character.ts'

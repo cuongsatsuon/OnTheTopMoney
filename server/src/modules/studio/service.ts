@@ -154,16 +154,17 @@ const invalidField = (path: string, message: string) => new AppError('VALIDATION
 
 /**
  * Story 10.2: brief / kịch bản kèm theo phải khớp request — `referenceAssetIds` đúng thứ tự `brief.references`, khung hình /
- * thời lượng như brief, kịch bản chỉ đi cùng brief. Trả kịch bản đã chuẩn hoá mốc giây.
+ * thời lượng như brief, kịch bản chỉ đi cùng brief. Trả kịch bản đã chuẩn hoá mốc giây. Story 10.4: video từ dự án gửi
+ * ảnh `museImages` (bộ sản phẩm + chân dung nhân vật) — không so với `brief.references` (`matchReferences = false`).
  */
-function checkBriefInput(input: ParsedCreateVideoJobPromptRequest): VideoScript | null {
+function checkBriefInput(input: ParsedCreateVideoJobPromptRequest, matchReferences: boolean): VideoScript | null {
   const { brief, script } = input
   if (!brief) {
     if (script) throw invalidField('brief', 'Kịch bản cần kèm brief')
     return null
   }
   const ids = brief.references.map((r) => r.assetId)
-  if (ids.length !== input.referenceAssetIds.length || ids.some((id, i) => id !== input.referenceAssetIds[i])) {
+  if (matchReferences && (ids.length !== input.referenceAssetIds.length || ids.some((id, i) => id !== input.referenceAssetIds[i]))) {
     throw invalidField('referenceAssetIds', STUDIO_REFERENCE_MISMATCH)
   }
   if (brief.aspect !== input.aspect || brief.durationSec !== input.durationSec) throw invalidField('brief', 'Brief không khớp khung hình / thời lượng')
@@ -179,7 +180,7 @@ export async function createVideoJob(
   input: ParsedCreateVideoJobPromptRequest,
   opts: { projectId?: string | undefined } = {},
 ): Promise<VideoJobDto> {
-  const script = checkBriefInput(input)
+  const script = checkBriefInput(input, !opts.projectId)
   if (!deps.studio.configured) throw studioFailure({ ok: false, kind: 'NOT_CONFIGURED' })
   if (!deps.media.configured) throw new AppError('MEDIA_NOT_CONFIGURED', 500, { message: 'CLOUDINARY_URL chưa đặt' })
   const refs = await uploadedImagesById(deps.db, input.referenceAssetIds)

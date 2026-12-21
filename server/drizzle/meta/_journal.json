@@ -358,6 +358,13 @@
       "when": 1797823055547,
       "tag": "0050_wild_mariko_yashida",
       "breakpoints": true
+    },
+    {
+      "idx": 51,
+      "version": "7",
+      "when": 1797826083086,
+      "tag": "0051_closed_drax",
+      "breakpoints": true
     }
   ]
 }

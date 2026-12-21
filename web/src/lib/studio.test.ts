@@ -131,8 +131,8 @@ const JOB = {
 } as VideoJobDto
 
 const state = (patch: Partial<Pick<VideoProjectDto, 'approved' | 'stale' | 'story' | 'script' | 'prompt'>> = {}) => ({
-  approved: { brief: false, story: false, script: false },
-  stale: { story: false, script: false, prompt: false },
+  approved: { brief: false, story: false, script: false, characters: false },
+  stale: { story: false, script: false, characters: false, prompt: false },
   story: null,
   script: null,
   prompt: null,
@@ -188,6 +188,10 @@ describe('lib/studio', () => {
     const again = recreateJobBody(JOB)
     expect(again).toMatchObject({ idea: 'Serum buổi sáng', prompt: 'Prompt cũ dài đủ', referenceAssetIds: [REF, REF2], script: JOB.script })
     expect(CreateVideoJobRequest.safeParse(again).success).toBe(true)
+    // Story 10.4: video từ dự án gửi ảnh Muse khác brief.references → bỏ brief / kịch bản, giữ prompt + ảnh.
+    const fromProject = recreateJobBody({ ...JOB, references: [{ assetId: REF2, url: IMG }, { assetId: REF, url: IMG }] })
+    expect(fromProject).toEqual({ idea: 'Serum buổi sáng', prompt: 'Prompt cũ dài đủ', aspect: '9:16', durationSec: 15, referenceAssetIds: [REF2, REF] })
+    expect(CreateVideoJobRequest.safeParse(fromProject).success).toBe(true)
     expect(canReuseScript(JOB)).toBe(true)
     expect(canReuseScript({ ...JOB, script: null })).toBe(false)
     expect(canReuseScript({ ...JOB, projectId: PROJECT })).toBe(false)
@@ -232,19 +236,32 @@ describe('lib/studio', () => {
 
 describe('lib/studio-project: thanh bước, lưu tự động, lỗi', () => {
   it('dấu bước: chưa làm / đã duyệt / cần làm lại; mở bước sau khi các bước trước đã duyệt', () => {
-    expect(stepMarks(state())).toEqual({ brief: 'todo', script: 'todo', video: 'todo' })
-    const ok = state({ approved: { brief: true, story: true, script: true }, story: STORY, script: SCRIPT, prompt: 'Prompt đủ dài' })
-    expect(stepMarks(ok)).toEqual({ brief: 'done', script: 'done', video: 'done' })
+    expect(stepMarks(state())).toEqual({ brief: 'todo', script: 'todo', characters: 'todo', video: 'todo' })
+    const all = { brief: true, story: true, script: true, characters: true }
+    const fresh = { story: false, script: false, characters: false, prompt: false }
+    const ok = state({ approved: all, story: STORY, script: SCRIPT, prompt: 'Prompt đủ dài' })
+    expect(stepMarks(ok)).toEqual({ brief: 'done', script: 'done', characters: 'done', video: 'done' })
     // Sửa brief sau khi đã có cốt truyện → brief cần làm lại; duyệt lại → cốt truyện "đã đổi".
-    expect(stepMarks({ ...ok, approved: { brief: false, story: true, script: true } }).brief).toBe('redo')
-    expect(stepMarks({ ...ok, stale: { story: true, script: false, prompt: false } }).script).toBe('redo')
-    expect(stepMarks({ ...ok, stale: { story: false, script: false, prompt: true } }).video).toBe('redo')
+    expect(stepMarks({ ...ok, approved: { ...all, brief: false } }).brief).toBe('redo')
+    expect(stepMarks({ ...ok, stale: { ...fresh, story: true } }).script).toBe('redo')
+    expect(stepMarks({ ...ok, stale: { ...fresh, prompt: true } }).video).toBe('redo')
+    // Story 10.4: cốt truyện đổi sau khi gắn → nhân vật làm lại; nhân vật sửa ở thư viện sau khi có prompt → làm lại.
+    expect(stepMarks({ ...ok, stale: { ...fresh, characters: true } }).characters).toBe('redo')
+    expect(stepMarks({ ...ok, approved: { ...all, characters: false } }).characters).toBe('redo')
+    expect(stepMarks({ ...ok, approved: { ...all, characters: false }, prompt: null }).characters).toBe('todo')
     expect(canOpenTab(state(), 'brief')).toBe(true)
     expect(canOpenTab(state(), 'script')).toBe(false)
-    expect(canOpenTab(state({ approved: { brief: true, story: false, script: false } }), 'script')).toBe(true)
-    expect(canOpenTab(state({ approved: { brief: true, story: true, script: false } }), 'video')).toBe(false)
+    expect(canOpenTab(state({ approved: { ...all, story: false, script: false, characters: false } }), 'script')).toBe(true)
+    expect(canOpenTab(state({ approved: { ...all, script: false, characters: false } }), 'characters')).toBe(false)
+    expect(canOpenTab(state({ approved: { ...all, characters: false } }), 'characters')).toBe(true)
+    expect(canOpenTab(state({ approved: { ...all, characters: false } }), 'video')).toBe(false)
     expect(canOpenTab(ok, 'video')).toBe(true)
-    expect([initialTab(state()), initialTab(state({ approved: { brief: true, story: false, script: false } })), initialTab(ok)]).toEqual(['brief', 'script', 'video'])
+    expect([
+      initialTab(state()),
+      initialTab(state({ approved: { ...all, story: false, script: false, characters: false } })),
+      initialTab(state({ approved: { ...all, characters: false } })),
+      initialTab(ok),
+    ]).toEqual(['brief', 'script', 'characters', 'video'])
   })
 
   it('body PATCH chỉ gồm phần đã đổi (bỏ phần chưa có) + revision, khớp schema server', () => {
