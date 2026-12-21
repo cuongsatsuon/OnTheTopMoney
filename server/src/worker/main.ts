@@ -348,7 +348,7 @@ try {
         logger.info(result, 'privacy: đã dọn dữ liệu theo hạn')
       },
       // Story 9.3 (AD-14): file Cloudinary không còn dòng nào tham chiếu (≥ 7 ngày tuổi, trần mỗi lượt, cầu dao).
-      // Story 10.1: một video Xưởng video (Muse qua sidecar → Cloudinary). Không retry; mọi lỗi chốt `failed` + mã.
+      // Story 10.1: một video Xưởng video (Muse qua sidecar → Cloudinary). Lỗi chốt `failed` + mã; sidecar bận → thử lại sau.
       'studio.generate': async (job) => {
         const result = await handleStudioGenerateJob(
           { db: dbHandle.db, studio, media, log: logger.child({ component: 'studio_generate' }) },

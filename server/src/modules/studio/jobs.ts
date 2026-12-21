@@ -124,8 +124,23 @@ async function discardUploaded(deps: StudioJobDeps, uploaded: readonly StoredStu
   }
 }
 
-/** Một lượt `studio.generate`. Không ném (trừ lỗi DB): mọi lỗi nghiệp vụ chốt `failed` + mã. */
-export async function handleGenerateJob(deps: StudioJobDeps, job: { data: unknown; signal?: AbortSignal | undefined }): Promise<GenerateOutcome> {
+/** Ném ra pg-boss để chạy lại lượt tạo khi sidecar đang bận lượt khác (job đã về `queued`; Muse chưa nhận lượt này). */
+export class GenerateRetry extends Error {
+  constructor() {
+    super('generate_retry_BUSY')
+    this.name = 'GenerateRetry'
+  }
+}
+
+/**
+ * Một lượt `studio.generate`. Lỗi nghiệp vụ chốt `failed` + mã. Riêng sidecar báo bận (503 `STUDIO_BUSY` — còn lượt tạo
+ * khác, vd lượt mồ côi sau khi worker khởi động lại; chưa gọi Muse) khi pg-boss còn lượt retry → job về `queued` rồi ném
+ * `GenerateRetry` (chờ `retryDelay` rồi thử lại); hết lượt → `STUDIO_UNAVAILABLE`.
+ */
+export async function handleGenerateJob(
+  deps: StudioJobDeps,
+  job: { data: unknown; signal?: AbortSignal | undefined; retryCount?: number | undefined; retryLimit?: number | undefined },
+): Promise<GenerateOutcome> {
   const { videoJobId } = JobData.parse(job.data)
   const now = () => deps.now?.() ?? new Date()
   const [row] = await deps.db
@@ -143,6 +158,7 @@ export async function handleGenerateJob(deps: StudioJobDeps, job: { data: unknow
   // Đã ghi `done` → không gì sau đó được xoá video đã upload / chốt `failed` (Story 10.6: worker không ghi dự án — bản chọn
   // của clip cảnh suy ra khi đọc).
   let committed = false
+  let busyRequeued = false
   try {
     if (!deps.studio.configured) throw new GenerateFailure('STUDIO_NOT_CONFIGURED', 'studio_not_configured')
     if (!deps.media.configured) throw new GenerateFailure('MEDIA_NOT_CONFIGURED', 'media_not_configured')
@@ -185,10 +201,22 @@ export async function handleGenerateJob(deps: StudioJobDeps, job: { data: unknow
     else if (signal.aborted) deps.log?.warn({ videoJobId: row.id, code, ms: Date.now() - started }, 'studio: tạo video quá giờ')
     else deps.log?.error({ videoJobId: row.id, errName: err instanceof Error ? err.name : typeof err }, 'studio: tạo video lỗi không lường trước')
     await discardUploaded(deps, uploaded, row.id)
+    // Sidecar bận → chưa có gì ở sidecar cho job này: trả về hàng chờ, không xoá file (lượt đang chạy là của job khác).
+    if (err instanceof GenerateFailure && err.message === 'generate_BUSY' && (job.retryCount ?? 0) < (job.retryLimit ?? 0)) {
+      const requeued = await deps.db
+        .update(videoJobs)
+        .set({ status: 'queued', startedAt: null })
+        .where(and(eq(videoJobs.id, row.id), eq(videoJobs.status, 'running')))
+        .returning({ id: videoJobs.id })
+      if (requeued.length) {
+        busyRequeued = true
+        throw new GenerateRetry()
+      }
+    }
     await markFailed(deps.db, row.id, code, now())
     return 'failed'
   } finally {
-    if (deps.studio.configured) {
+    if (deps.studio.configured && !busyRequeued) {
       const res = await deps.studio.deleteFiles(row.id).catch(() => null)
       if (res && !res.ok) deps.log?.debug({ videoJobId: row.id, kind: res.kind }, 'studio: chưa xoá được file ở sidecar')
     }

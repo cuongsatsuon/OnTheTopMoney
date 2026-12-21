@@ -34,7 +34,7 @@ import { buildApp } from '../src/app/app.ts'
 import { SESSION_COOKIE } from '../src/app/auth/index.ts'
 import { setOpenAiKey } from '../src/modules/ai/index.ts'
 import { createSession } from '../src/modules/settings/index.ts'
-import { ConcatRetry, handleConcatJob, handleGenerateJob, sweepStaleVideoJobs } from '../src/modules/studio/index.ts'
+import { ConcatRetry, GenerateRetry, handleConcatJob, handleGenerateJob, sweepStaleVideoJobs } from '../src/modules/studio/index.ts'
 import { createDb, type DbHandle } from '../src/platform/db/index.ts'
 import { createEventPublisher, type EventPublisher } from '../src/platform/events/index.ts'
 import { createBoss, createJobSender, ensureQueues, type JobSender } from '../src/platform/jobs/index.ts'
@@ -324,6 +324,27 @@ describe('Story 10.6: tạo clip từng cảnh', () => {
     await runGenerate()
     cur = await reload(cur)
     expect(cur.clips.scenes[1]!.pick?.jobId).toBe(scene.takes[2]!.id)
+  })
+  it('sidecar bận (503 STUDIO_BUSY, chưa gọi Muse) → job về hàng chờ + ném GenerateRetry, không xoá file; hết lượt → STUDIO_UNAVAILABLE', async () => {
+    const { p } = await ready()
+    await clips(p, [0])
+    const [row] = await handle.sql<{ data: { videoJobId: string } }[]>`select data from pgboss.job where name = 'studio.generate'`
+    const id = row!.data.videoJobId
+    const run = (retryCount: number) => handleGenerateJob({ db: handle.db, studio, media, log }, { data: { videoJobId: id }, retryCount, retryLimit: 2 })
+    const deletes = () => sidecar.requests.filter((r) => r.method === 'DELETE' && r.path === `/files/${id}`).length
+    sidecar.nextGenerate = 'busy'
+    await expect(run(0)).rejects.toBeInstanceOf(GenerateRetry)
+    expect(await jobRow(id)).toMatchObject({ status: 'queued', error_code: null })
+    expect(deletes()).toBe(0)
+    // Lượt sau sidecar rảnh → tạo bình thường.
+    expect(await run(1)).toBe('done')
+    expect((await jobRow(id)).status).toBe('done')
+    // Hết lượt thử lại → chốt lỗi như cũ.
+    await clips(await reload(p), [0])
+    const [next] = await handle.sql<{ data: { videoJobId: string } }[]>`select data from pgboss.job where name = 'studio.generate' and data->>'videoJobId' <> ${id}`
+    sidecar.nextGenerate = 'busy'
+    expect(await handleGenerateJob({ db: handle.db, studio, media, log }, { data: next!.data, retryCount: 2, retryLimit: 2 })).toBe('failed')
+    expect(await jobRow(next!.data.videoJobId)).toMatchObject({ status: 'failed', error_code: 'STUDIO_UNAVAILABLE' })
   })
 })
 

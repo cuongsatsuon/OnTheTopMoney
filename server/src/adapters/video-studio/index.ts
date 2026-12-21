@@ -4,11 +4,21 @@
 // phân loại. Không bao giờ đưa token, OTP, email hay thông báo lỗi gốc của sidecar vào kết quả. Khởi tạo không gọi mạng.
 // Story 10.6: `concat` — sidecar tải các clip (URL Cloudinary https), chuẩn hoá + nối bằng ffmpeg, trả file `video-1.mp4`
 // trong thư mục của job ghép (lấy về bằng `fetchFile` như video Muse) + độ dài thật (ffprobe).
+// Lời gọi tạo / ghép chỉ có phản hồi khi sidecar xong (tới ~11–13 phút): `fetch` dựng sẵn của Node tự cắt ở 300 giây chờ
+// header (`headersTimeout` của undici) — dưới hạn của ta → server báo hỏng trong khi sidecar vẫn tạo và giữ khoá. Vì vậy
+// mặc định gọi bằng `fetch` của gói `undici` với Agent tắt hai hạn đó; hạn thật là `AbortSignal` của từng lời gọi.
+import { Agent, fetch as undiciFetch } from 'undici'
+
 export const STUDIO_ERROR_KINDS = [
   /** Chưa đặt `VIDEO_STUDIO_URL` / `VIDEO_STUDIO_TOKEN` — không gọi mạng. */
   'NOT_CONFIGURED',
-  /** Không kết nối được, hết giờ chờ phản hồi HTTP, 5xx lạ (gồm 503 `STUDIO_BUSY`: sidecar còn lượt tạo khác), phản hồi hỏng. */
+  /** Không kết nối được, hết giờ chờ phản hồi HTTP, 5xx lạ, phản hồi hỏng. */
   'UNREACHABLE',
+  /**
+   * Sidecar 503 `STUDIO_BUSY`: đang chạy lượt tạo / ghép khác (vd lượt mồ côi sau khi worker khởi động lại) — từ chối ngay,
+   * chưa gọi Muse (không tốn lượt) → bên gọi thử lại sau được.
+   */
+  'BUSY',
   /** Sidecar 403: token hai bên không khớp. */
   'TOKEN_REJECTED',
   /** Chưa đăng nhập Muse / phiên Muse hết (sidecar 401). */
@@ -133,6 +143,11 @@ export const REQUEST_TIMEOUT_MS = 30_000
 export const LOGIN_TIMEOUT_MS = 120_000
 export const FILE_TIMEOUT_MS = 120_000
 export const GENERATE_GRACE_MS = 150_000
+
+/** Agent cho lời gọi sidecar: tắt `headersTimeout` / `bodyTimeout` (mặc định 300 giây) — hạn do `AbortSignal` từng lời gọi. */
+const longWaitAgent = new Agent({ headersTimeout: 0, bodyTimeout: 0 })
+const sidecarFetch = ((input: string, init?: RequestInit) =>
+  undiciFetch(input, { ...(init as Parameters<typeof undiciFetch>[1]), dispatcher: longWaitAgent })) as unknown as typeof fetch
 /** Story 10.6: hạn HTTP lời gọi ghép — sidecar tự chốt cả lượt (tải clip + ffprobe + ffmpeg) ở 720 giây, thêm 60 giây dư. */
 export const CONCAT_TIMEOUT_MS = 780_000
 
@@ -145,6 +160,7 @@ const notConfigured = async (): Promise<StudioFailure> => ({ ...NOT_CONFIGURED }
 /** Sidecar `{code}` + HTTP status → loại lỗi. */
 export function classifyStudioError(status: number, code: unknown): StudioErrorKind {
   if (status === 403) return 'TOKEN_REJECTED'
+  if (status === 503 && code === 'STUDIO_BUSY') return 'BUSY'
   if (status === 401 || code === 'MUSE_NOT_LOGGED_IN') return 'NOT_LOGGED_IN'
   if (code === 'MUSE_LOGIN_FAILED') return 'LOGIN_FAILED'
   if (status === 409 || code === 'MUSE_LOGIN_EXPIRED') return 'LOGIN_EXPIRED'
@@ -185,7 +201,7 @@ export function createVideoStudioClient(config: VideoStudioConfig, options: Vide
       concat: notConfigured,
     }
   }
-  const doFetch = options.fetch ?? fetch
+  const doFetch = options.fetch ?? sidecarFetch
   const timeoutMs = options.timeoutMs ?? REQUEST_TIMEOUT_MS
   const loginTimeoutMs = options.loginTimeoutMs ?? LOGIN_TIMEOUT_MS
   const fileTimeoutMs = options.fileTimeoutMs ?? FILE_TIMEOUT_MS

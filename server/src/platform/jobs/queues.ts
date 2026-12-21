@@ -608,13 +608,16 @@ export const QUEUES = {
     expireInSeconds: 900,
     cron: { expression: '0 5 * * *', tz: CRON_TZ },
   },
-  // Module `studio` (Story 10.1, AD-25): một video Muse qua sidecar `video-studio`. KHÔNG retry — Muse có thể đã nhận
-  // lượt tạo (trừ hạn mức tài khoản) trước khi lỗi; chủ shop tự bấm tạo lại. Chống trùng bằng `UPDATE … WHERE
-  // status='queued'`. Concurrency 1: sidecar tạo tuần tự. Hạn 900 giây ≥ chờ Muse 540 (+ 90 giây của sidecar) + tải về / upload
-  // Cloudinary (handler tự đặt hạn chót ngắn hơn và chốt `failed` khi quá giờ).
+  // Module `studio` (Story 10.1, AD-25): một video Muse qua sidecar `video-studio`. Lỗi sau khi đã gọi Muse KHÔNG thử lại —
+  // Muse có thể đã nhận lượt tạo (trừ hạn mức tài khoản); handler chốt `failed`, chủ shop tự bấm tạo lại. Chỉ khi sidecar báo
+  // bận (503 `STUDIO_BUSY`, chưa gọi Muse) handler trả job về `queued` và ném → pg-boss thử lại sau 60 giây, tới 15 lần
+  // (đủ chờ một lượt mồ côi ≤ ~11 phút). Lỗi DB ném ra cũng được thử lại nhưng vô hại: job không còn `queued` → bỏ qua.
+  // Chống trùng bằng `UPDATE … WHERE status='queued'`. Concurrency 1: sidecar tạo tuần tự. Hạn 900 giây ≥ chờ Muse 540
+  // (+ 90 giây của sidecar) + tải về / upload Cloudinary (handler tự đặt hạn chót ngắn hơn và chốt `failed` khi quá giờ).
   'studio.generate': {
     policy: 'standard',
-    retryLimit: 0,
+    retryLimit: 15,
+    retryDelay: 60,
     concurrency: 1,
     expireInSeconds: 900,
     pollingIntervalSeconds: 0.5,

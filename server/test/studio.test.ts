@@ -916,7 +916,7 @@ describe('POST /studio/jobs + studio.generate', () => {
     expect(job).toMatchObject({ status: 'queued', idea: 'Ý tưởng serum', aspect: '9:16', durationSec: 10, referenceCount: 1, videos: [], errorCode: null })
     const [queued] = await handle.sql<{ data: { videoJobId: string }; retry_limit: number }[]>`
       select data, retry_limit from pgboss.job where name = 'studio.generate'`
-    expect(queued).toEqual({ data: { videoJobId: job.id }, retry_limit: 0 })
+    expect(queued).toEqual({ data: { videoJobId: job.id }, retry_limit: 15 })
 
     expect(await runJob(job.id)).toBe('done')
     const generate = sidecar.requests.find((r) => r.path === '/generate')!.body as { jobRef: string; prompt: string; images: { mime: string }[]; timeoutSec: number }

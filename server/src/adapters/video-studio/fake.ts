@@ -1,6 +1,6 @@
 // Sidecar Xưởng video giả cho test (Story 10.1): một `fetch` trong bộ nhớ nói đúng HTTP API của `video-studio/`
 // (token, đăng nhập OTP, tạo video, tải / xoá file). Adapter thật (`createVideoStudioClient`) chạy nguyên vẹn trên nó.
-// - `loggedIn` / `validOtp` / `nextGenerate` (`ok` | `timeout` | `not_logged_in` | `muse_error` | `no_files` | `hang`)
+// - `loggedIn` / `validOtp` / `nextGenerate` (`ok` | `timeout` | `not_logged_in` | `muse_error` | `no_files` | `hang` | `busy`)
 //   điều khiển kết quả; `requests` ghi lại mọi lời gọi (body đã parse, không có token).
 // - `failNext('network' | <status>)`: lời gọi kế tiếp lỗi mạng hoặc trả status đó.
 // - Story 10.6: `POST /concat` — `nextConcat` (`ok` | `failed` | `bad_url`) điều khiển kết quả; thành công → `video-1.mp4` trong
@@ -11,7 +11,7 @@ export interface FakeStudioRequest {
   body: unknown
 }
 
-export type FakeGenerateMode = 'ok' | 'timeout' | 'not_logged_in' | 'muse_error' | 'no_files' | 'hang'
+export type FakeGenerateMode = 'ok' | 'timeout' | 'not_logged_in' | 'muse_error' | 'no_files' | 'hang' | 'busy'
 export type FakeConcatMode = 'ok' | 'failed' | 'bad_url' | 'clip_gone'
 
 export interface FakeVideoStudio {
@@ -108,6 +108,7 @@ export function createFakeVideoStudio(options: { token?: string; url?: string } 
           signal.addEventListener('abort', () => reject(signal.reason), { once: true })
         })
       }
+      if (mode === 'busy') return err(503, 'STUDIO_BUSY')
       if (mode === 'timeout') return err(504, 'MUSE_TIMEOUT')
       if (mode === 'muse_error') return err(502, 'MUSE_ERROR')
       if (mode === 'not_logged_in') {

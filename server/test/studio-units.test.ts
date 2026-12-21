@@ -7,6 +7,8 @@
 // trong `pickMuseImages` + dòng "Image 1 is the opening frame".
 // Story 10.6: ảnh clip cảnh (`pickSceneImages`), prompt một cảnh (`assembleScenePrompt`), dòng định dạng của job `scene`,
 // đọc clip lưu (`scene-clips.ts`), adapter `concat`, 12 cảnh, token đầu ra theo `VIDEO_SCENES_MAX`.
+import { createServer } from 'node:http'
+import type { AddressInfo } from 'node:net'
 import {
   VIDEO_AI_PROMPT_MAX,
   VIDEO_PROMPT_MAX,
@@ -826,6 +828,28 @@ describe('adapters/video-studio', () => {
     expect(classifyStudioError(422, 'VALIDATION_FAILED')).toBe('INVALID_REQUEST')
     expect(classifyStudioError(404, 'NOT_FOUND')).toBe('NOT_FOUND')
     expect(classifyStudioError(502, undefined)).toBe('UNREACHABLE')
+    expect(classifyStudioError(503, 'STUDIO_BUSY')).toBe('BUSY')
+    expect(classifyStudioError(503, undefined)).toBe('UNREACHABLE')
+  })
+
+  it('không truyền fetch → gọi sidecar thật bằng fetch của undici (Agent tắt hạn 300 giây chờ header) — kèm token, đọc JSON', async () => {
+    const seen: { token: string | undefined; url: string | undefined }[] = []
+    const server = createServer((req, res) => {
+      seen.push({ token: req.headers['x-studio-token'] as string | undefined, url: req.url })
+      setTimeout(() => {
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ loggedIn: true, pendingLogin: null }))
+      }, 20)
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    try {
+      const { port } = server.address() as AddressInfo
+      const studio = createVideoStudioClient({ VIDEO_STUDIO_URL: `http://127.0.0.1:${port}`, VIDEO_STUDIO_TOKEN: FAKE_STUDIO_TOKEN })
+      expect(await studio.status()).toEqual({ ok: true, loggedIn: true, pendingLogin: null })
+      expect(seen).toEqual([{ token: FAKE_STUDIO_TOKEN, url: '/auth/status' }])
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()))
+    }
   })
 })
 

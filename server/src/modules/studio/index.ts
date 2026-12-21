@@ -80,6 +80,7 @@ export { checkSceneClip, createMontage, createSceneClips, pickSceneClip, setScen
 export {
   CONCAT_DEADLINE_MS,
   ConcatRetry,
+  GenerateRetry,
   GENERATE_DEADLINE_MS,
   MONTAGE_SIZE,
   MUSE_WAIT_SEC,
